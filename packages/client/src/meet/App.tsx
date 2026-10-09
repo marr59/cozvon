@@ -1,0 +1,801 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { asMediaSource, STUDIO_CONSTRAINTS, WebRTC } from '../webrtc';
+import { connect, disconnect, onMessage, onUnexpectedClose, send, waitFor } from './signaling';
+
+type Phase =
+  | 'lobby'
+  | 'connecting'
+  | 'knocking'
+  | 'denied'
+  | 'waiting'
+  | 'in-call'
+  | 'reconnecting'
+  | 'full'
+  | 'error';
+
+/**
+ * The pass the server hands out on admission. Kept per room in sessionStorage
+ * so the auto-reconnect does not make the host re-approve the same guest every
+ * time a flaky network drops the socket.
+ */
+const passKey = (room: string) => `meet_pass_${room}`;
+
+/**
+ * Peak level of a stream, 0..1. Routing a DAW into a browser is the step people
+ * get wrong -- wrong device, DAW not playing, output not duplicated -- and a
+ * silent stream looks exactly like a working one. A meter turns "did I set this
+ * up right?" into something you can see before anyone is listening.
+ */
+function useLevelMeter(stream: MediaStream | null): number {
+  const [level, setLevel] = useState(0);
+
+  useEffect(() => {
+    if (!stream || stream.getAudioTracks().length === 0) {
+      setLevel(0);
+      return;
+    }
+    const ctx = new AudioContext();
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    const source = ctx.createMediaStreamSource(stream);
+    source.connect(analyser);
+
+    const buf = new Float32Array(analyser.fftSize);
+    let decayed = 0;
+    const timer = window.setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let peak = 0;
+      for (const v of buf) {
+        const a = Math.abs(v);
+        if (a > peak) peak = a;
+      }
+      // Decay slowly so a meter does not flicker on transients.
+      decayed = Math.max(peak, decayed * 0.8);
+      // Round before storing: a meter is 8px tall, and re-rendering the whole
+      // call for a 0.001 change costs far more than the precision is worth.
+      const next = Math.round(decayed * 100) / 100;
+      setLevel((prev) => (prev === next ? prev : next));
+    }, 100);
+
+    return () => {
+      window.clearInterval(timer);
+      source.disconnect();
+      void ctx.close();
+    };
+  }, [stream]);
+
+  return level;
+}
+
+/** Room name comes from the URL path, so a personal link is just an address. */
+function roomFromUrl(): string {
+  return decodeURIComponent(window.location.pathname.replace(/^\/+|\/+$/g, '')).toLowerCase();
+}
+
+function randomRoom(): string {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  return Array.from({ length: 6 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+}
+
+/**
+ * Silence thresholds for the studio feed. A mix sits well below full scale
+ * (pre-limiter material around -30 dBFS is normal) and has real pauses in it,
+ * so the warning has to be both quieter and slower than a naive check: the
+ * first version fired on every gap between phrases and told one caller that the other side
+ * heard nothing while they were listening fine.
+ */
+const SILENCE_LEVEL = 0.003; // ≈ -50 dBFS peak
+const SILENCE_GRACE_MS = 6000;
+
+const FIRST_RETRY_MS = 500;
+const MAX_RETRY_MS = 10_000;
+
+/**
+ * One participant's video. The stream object is owned by WebRTC and mutates as
+ * tracks arrive, so the tile attaches it on every render rather than copying.
+ */
+function PeerTile({ peerId, rtc, speaking, small, cameraOff }: {
+  peerId: string;
+  rtc: WebRTC | null;
+  speaking: boolean;
+  small?: boolean;
+  cameraOff?: boolean;
+}) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const stream = rtc?.peerStream(peerId);
+    // Only when it actually changed: assigning srcObject restarts decoding,
+    // and this component re-renders whenever anything in the call does.
+    if (ref.current && stream && ref.current.srcObject !== stream) {
+      ref.current.srcObject = stream;
+    }
+  });
+  return (
+    <div className={`tile${small ? ' small' : ''}${speaking ? ' speaking' : ''}`}>
+      {/* The element stays mounted with the camera off -- the voice comes out
+          of it, and the cover is drawn on top rather than in its place. */}
+      <video ref={ref} autoPlay playsInline />
+      {cameraOff && (
+        <div className="tile-off">
+          <span className="tile-off-icon">🎥</span>
+          <span>Камера выключена</span>
+        </div>
+      )}
+      {speaking && <span className="tile-badge">🎧 играет</span>}
+    </div>
+  );
+}
+
+export default function App() {
+  const [room] = useState(roomFromUrl);
+  const [phase, setPhase] = useState<Phase>(room ? 'connecting' : 'lobby');
+  const [error, setError] = useState('');
+  const [micOn, setMicOn] = useState(true);
+  const [camOn, setCamOn] = useState(true);
+  const [copied, setCopied] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [isHost, setIsHost] = useState(false);
+  const [knockFrom, setKnockFrom] = useState<string | null>(null);
+  const [remoteScreen, setRemoteScreen] = useState(false);
+  const [shareError, setShareError] = useState('');
+  const [studioOn, setStudioOn] = useState(false);
+  const [studioPanel, setStudioPanel] = useState(false);
+  const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
+  const [studioDevice, setStudioDevice] = useState('');
+  const [remoteMusic, setRemoteMusic] = useState(false);
+  const [peers, setPeers] = useState<string[]>([]);
+  const [screenPeer, setScreenPeer] = useState<string | null>(null);
+  const [floor, setFloor] = useState<string | null>(null);
+  const [selfId, setSelfId] = useState<string | null>(null);
+  const [camerasOff, setCamerasOff] = useState<string[]>([]);
+  const [floorBusy, setFloorBusy] = useState(false);
+  const [musicVolume, setMusicVolume] = useState(1);
+  const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
+  const [portrait, setPortrait] = useState(() => window.innerHeight > window.innerWidth);
+  const [liveStudioStream, setLiveStudioStream] = useState<MediaStream | null>(null);
+
+  const rtcRef = useRef<WebRTC | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const localRef = useRef<HTMLVideoElement>(null);
+  const remoteRef = useRef<HTMLVideoElement>(null);
+  const remoteScreenRef = useRef<HTMLVideoElement>(null);
+  const screenPreviewRef = useRef<HTMLVideoElement>(null);
+  const musicRef = useRef<HTMLAudioElement>(null);
+
+  const selfIdRef = useRef<string | null>(null);
+  const camOnRef = useRef(true);
+  const attemptsRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const leavingRef = useRef(false);
+
+  /**
+   * Open a socket and claim the room. Every reconnect is a brand new peerId
+   * server-side, so the SFU wiring is rebuilt from scratch -- but the camera
+   * stream is acquired once and kept, so a blip costs a second of video rather
+   * than a fresh permission prompt.
+   */
+  const openSession = useCallback(async () => {
+    if (leavingRef.current) return;
+
+    const rtc = rtcRef.current;
+    if (!rtc) return;
+    rtc.resetTransports();
+
+    // A long call can outlive its capture: sleeping the laptop, unplugging a
+    // webcam or an OS-level camera reset leaves the tracks "ended", and
+    // producing from a dead track throws. Re-acquire only when that happened,
+    // so the usual reconnect stays silent.
+    const stream = streamRef.current;
+    if (!stream || stream.getTracks().some((t) => t.readyState === 'ended')) {
+      try {
+        stream?.getTracks().forEach((t) => t.stop());
+        const fresh = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        streamRef.current = fresh;
+        rtc.setLocalStream(fresh);
+        if (localRef.current) localRef.current.srcObject = fresh;
+      } catch {
+        setError('Камера или микрофон пропали. Обнови страницу и разреши доступ.');
+        setPhase('error');
+        return;
+      }
+    }
+
+    connect();
+    await waitFor('connected');
+    if (leavingRef.current) return;
+    send({ type: 'join_call', room, pass: sessionStorage.getItem(passKey(room)) ?? undefined });
+  }, [room]);
+
+  const scheduleReconnect = useCallback(() => {
+    if (leavingRef.current || retryTimerRef.current !== null) return;
+
+    setPhase('reconnecting');
+    const attempt = ++attemptsRef.current;
+    const delay = Math.min(FIRST_RETRY_MS * 2 ** (attempt - 1), MAX_RETRY_MS);
+
+    retryTimerRef.current = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      void openSession();
+    }, delay);
+  }, [openSession]);
+
+  const start = useCallback(async () => {
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    } catch {
+      setError('Нет доступа к камере или микрофону. Разреши доступ в браузере и обнови страницу.');
+      setPhase('error');
+      return;
+    }
+    streamRef.current = stream;
+
+    const rtc = new WebRTC({ send, waitFor });
+    rtc.setLocalStream(stream);
+    rtcRef.current = rtc;
+    if (localRef.current) localRef.current.srcObject = stream;
+
+    rtc.onRemoteChange(() => setPeers(rtc.remotePeers()));
+
+    rtc.onRemoteScreenChange(() => {
+      const who = rtc.screenPeer();
+      setScreenPeer(who);
+      setRemoteScreen(who !== null);
+      setPeers(rtc.remotePeers());
+      // The element only exists while a screen is up, so attach after render.
+      requestAnimationFrame(() => {
+        const st = who ? rtc.peerScreenStream(who) : undefined;
+        if (remoteScreenRef.current && st) remoteScreenRef.current.srcObject = st;
+      });
+    });
+
+    rtc.onRemoteMusicChange(() => {
+      const who = rtc.musicPeers()[0] ?? null;
+      setRemoteMusic(who !== null);
+      requestAnimationFrame(() => {
+        const st = who ? rtc.peerMusicStream(who) : undefined;
+        if (musicRef.current) musicRef.current.srcObject = st ?? null;
+      });
+    });
+
+    // A reconnect re-opens the studio capture; point the meter at the new one.
+    rtc.onStudioStreamChange((studio) => setLiveStudioStream(studio));
+
+    // Sharing can also end from the browser's own "Stop sharing" bar.
+    rtc.onScreenShareEnded(() => setSharing(false));
+
+    onMessage(async (msg) => {
+      const current = rtcRef.current;
+      if (!current || leavingRef.current) return;
+
+      switch (msg.type) {
+        case 'awaiting_approval':
+          setPhase('knocking');
+          break;
+        case 'knock':
+          // As host: someone is at the door. As guest: retry, the door changed hands.
+          if (msg.peerId) setKnockFrom(msg.peerId);
+          break;
+        case 'knock_denied':
+          setError('Хозяин комнаты не впустил.');
+          setPhase('denied');
+          break;
+        case 'knock_timeout':
+          setError('Никто не ответил. Попробуй ещё раз или напиши хозяину комнаты.');
+          setPhase('denied');
+          break;
+        case 'host_gone':
+          setError('Комната опустела. Зайди снова — теперь дверь свободна.');
+          setPhase('denied');
+          break;
+        case 'host_changed':
+          setIsHost(Boolean(msg.isHost));
+          break;
+        case 'floor_changed':
+          setFloor(msg.peerId ?? null);
+          setFloorBusy(false);
+          // Someone else took the turn: stop sending our own mix.
+          if (msg.peerId !== selfIdRef.current && current.isSendingStudio()) {
+            current.stopStudioAudio();
+            setLiveStudioStream(null);
+            setStudioOn(false);
+          }
+          break;
+        case 'floor_busy':
+          setFloorBusy(true);
+          setTimeout(() => setFloorBusy(false), 4000);
+          break;
+        case 'call_joined':
+          attemptsRef.current = 0;
+          setCamerasOff(Array.isArray(msg.camerasOff) ? msg.camerasOff : []);
+          setIsHost(Boolean(msg.isHost));
+          setKnockFrom(null);
+          setSelfId(msg.peerId ?? null);
+          selfIdRef.current = msg.peerId ?? null;
+          setFloor(msg.floor ?? null);
+          if (typeof msg.pass === 'string') sessionStorage.setItem(passKey(room), msg.pass);
+          // A reconnect is a new peerId, so the room has forgotten that this
+          // camera is off. Say it again, or everyone sees a black tile.
+          if (!camOnRef.current) send({ type: 'camera_state', on: false });
+          // Produce right away; whoever is already here will get new_producer.
+          await current.startProducing();
+          setPhase(msg.peers.length > 0 ? 'in-call' : 'waiting');
+          break;
+        case 'peer_joined':
+          setPhase('in-call');
+          break;
+        case 'peer_left_room':
+          break;
+        case 'new_producer':
+          await current.consume(msg.producerPeerId, msg.kind, asMediaSource(msg.source));
+          setPhase('in-call');
+          break;
+        case 'producer_closed':
+          current.closeRemoteStream(msg.producerPeerId, msg.kind, asMediaSource(msg.source));
+          break;
+        case 'peer_camera':
+          setCamerasOff((prev) => {
+            const without = prev.filter((id) => id !== msg.peerId);
+            return msg.on ? without : [...without, msg.peerId];
+          });
+          break;
+        case 'peer_left':
+          setCamerasOff((prev) => prev.filter((id) => id !== msg.peerId));
+          current.removePeer(msg.peerId);
+          setPeers(current.remotePeers());
+          setKnockFrom(null);
+          setPhase(current.remotePeers().length > 0 ? 'in-call' : 'waiting');
+          break;
+        case 'room_full':
+          // On a reconnect the server may not have reaped our previous socket
+          // yet, so our own stale peer is holding the second slot. Wait it out
+          // instead of telling the user the room is taken.
+          if (attemptsRef.current > 0) {
+            disconnect();
+            scheduleReconnect();
+          } else {
+            setError('В этой комнате уже двое. Подожди, пока кто-то выйдет.');
+            setPhase('full');
+          }
+          break;
+        case 'call_error':
+          setError(msg.message ?? 'Ошибка комнаты');
+          setPhase('error');
+          break;
+      }
+    });
+
+    // The socket rides TCP/443 through nginx, the media rides UDP to the worker
+    // ports -- so the media can die while the socket keeps answering
+    // heartbeats, and nothing would ever trigger a rebuild. Drop the socket on
+    // purpose: the server frees this peer at once and the rejoin path that
+    // already handles WS drops takes it from there.
+    rtc.onMediaFailure(() => {
+      if (leavingRef.current) return;
+      disconnect();
+      scheduleReconnect();
+    });
+
+    onUnexpectedClose(() => scheduleReconnect());
+
+    await openSession();
+  }, [openSession, scheduleReconnect]);
+
+  useEffect(() => {
+    if (room) void start();
+
+    // A reconnect timer can be sitting on a long backoff when the network comes
+    // back or the tab wakes up; both are a cue to stop waiting and try now.
+    const hurry = () => {
+      if (leavingRef.current || retryTimerRef.current === null) return;
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+      void openSession();
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') hurry(); };
+    window.addEventListener('online', hurry);
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      leavingRef.current = true;
+      window.removeEventListener('online', hurry);
+      document.removeEventListener('visibilitychange', onVisible);
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      rtcRef.current?.cleanup();
+      disconnect();
+    };
+    // Join once for the room in the URL; later joins go through navigation.
+  }, []);
+
+  const stopPreview = useCallback(() => {
+    setPreviewStream((prev) => {
+      prev?.getTracks().forEach((t) => t.stop());
+      return null;
+    });
+  }, []);
+
+  /** Listen to the chosen input locally so the meter can prove it is alive. */
+  const startPreview = useCallback(async (deviceId: string) => {
+    stopPreview();
+    if (!deviceId) return;
+    try {
+      const audio: MediaTrackConstraints = { ...STUDIO_CONSTRAINTS, deviceId: { exact: deviceId } };
+      setPreviewStream(await navigator.mediaDevices.getUserMedia({ audio, video: false }));
+    } catch {
+      setShareError('Этот вход не открылся. Выбери другой.');
+    }
+  }, [stopPreview]);
+
+  const previewLevel = useLevelMeter(previewStream);
+  const liveLevel = useLevelMeter(liveStudioStream);
+  const [silentTooLong, setSilentTooLong] = useState(false);
+
+  // Only complain once the feed has been quiet continuously -- a pause in the
+  // music is not a broken route.
+  useEffect(() => {
+    if (!studioOn) {
+      setSilentTooLong(false);
+      return;
+    }
+    if (liveLevel > SILENCE_LEVEL) {
+      setSilentTooLong(false);
+      return;
+    }
+    const t = window.setTimeout(() => setSilentTooLong(true), SILENCE_GRACE_MS);
+    return () => window.clearTimeout(t);
+  }, [studioOn, liveLevel]);
+
+  // Must stay with the other hooks: the phase screens below return early, and a
+  // hook after them changes the hook count between renders.
+  useEffect(() => {
+    if (musicRef.current) musicRef.current.volume = musicVolume;
+  }, [musicVolume, remoteMusic]);
+
+  /**
+   * Own preview, re-attached on every phase change. It used to be attached once
+   * at startup, which works for the host but not for a guest: the knock screen
+   * returns early, so the element the stream was handed to is destroyed while
+   * waiting at the door, and being let in mounts a fresh one with nothing in
+   * it. That is why a user saw a black square of themselves on 09.10 while hearing
+   * the room fine.
+   */
+  useEffect(() => {
+    const el = localRef.current;
+    const stream = streamRef.current;
+    if (el && stream && el.srcObject !== stream) el.srcObject = stream;
+  }, [phase]);
+
+  useEffect(() => {
+    if (!studioPanel) stopPreview();
+  }, [studioPanel, stopPreview]);
+
+  // A phone held upright has no room for side-by-side faces: two tiles 186px
+  // wide and 600 tall is how one user's screen ended up half black. Stack them
+  // instead, and let the grid share the height evenly.
+  useEffect(() => {
+    const onResize = () => setPortrait(window.innerHeight > window.innerWidth);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+
+  const createRoom = () => {
+    window.location.pathname = `/${randomRoom()}`;
+  };
+
+  const hangUp = () => {
+    leavingRef.current = true;
+    if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+    rtcRef.current?.cleanup();
+    send({ type: 'leave_call' });
+    disconnect();
+    window.location.pathname = '/';
+  };
+
+  const toggleMic = () => {
+    const next = !micOn;
+    rtcRef.current?.setAudioEnabled(next);
+    setMicOn(next);
+  };
+
+  const toggleCam = () => {
+    const next = !camOn;
+    rtcRef.current?.setVideoEnabled(next);
+    camOnRef.current = next;
+    setCamOn(next);
+    // Turning the camera off does not stop the video -- the far side would see
+    // black frames and no reason for them. Tell the room.
+    send({ type: 'camera_state', on: next });
+  };
+
+  const answerKnock = (allow: boolean) => {
+    if (!knockFrom) return;
+    send({ type: 'answer_knock', peerId: knockFrom, allow });
+    setKnockFrom(null);
+  };
+
+  const canShareScreen = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+
+  const toggleShare = async () => {
+    const rtc = rtcRef.current;
+    if (!rtc) return;
+    setShareError('');
+
+    if (sharing) {
+      rtc.stopScreenShare();
+      setSharing(false);
+      return;
+    }
+    try {
+      const stream = await rtc.startScreenShare();
+      setSharing(true);
+      requestAnimationFrame(() => {
+        if (screenPreviewRef.current) screenPreviewRef.current.srcObject = stream;
+      });
+    } catch (e) {
+      // Cancelling the picker is a NotAllowedError -- not worth a message.
+      if ((e as Error)?.name !== 'NotAllowedError') {
+        setShareError('Не получилось начать показ экрана.');
+      }
+      setSharing(false);
+    }
+  };
+
+  /**
+   * Device labels are only exposed once mic permission is granted, which it is
+   * by the time a call is up -- so the list shows "BlackHole 2ch" rather than a
+   * row of opaque ids.
+   */
+  const openStudioPanel = async () => {
+    setShareError('');
+    const all = await navigator.mediaDevices.enumerateDevices();
+    const audioIn = all.filter((d) => d.kind === 'audioinput');
+    setInputs(audioIn);
+    // Virtual devices are what a DAW feed comes through; preselect one.
+    const likely = audioIn.find((d) => /blackhole|source-nexus|loopback|aggregate|soundgrid/i.test(d.label));
+    const pick = studioDevice || likely?.deviceId || audioIn[0]?.deviceId || '';
+    setStudioDevice(pick);
+    setStudioPanel(true);
+    void startPreview(pick);
+  };
+
+  const toggleStudio = async () => {
+    const rtc = rtcRef.current;
+    if (!rtc) return;
+    setShareError('');
+
+    if (studioOn) {
+      rtc.stopStudioAudio();
+      send({ type: 'release_floor' });
+      setLiveStudioStream(null);
+      setStudioOn(false);
+      return;
+    }
+
+    // Claim the turn before opening the feed, so two people cannot both play.
+    if (floor && floor !== selfIdRef.current) {
+      setFloorBusy(true);
+      setTimeout(() => setFloorBusy(false), 4000);
+      return;
+    }
+    send({ type: 'take_floor' });
+    try {
+      stopPreview();
+      const live = await rtc.startStudioAudio(studioDevice || null);
+      setLiveStudioStream(live);
+      setStudioOn(true);
+      setStudioPanel(false);
+    } catch {
+      setShareError('Не получилось открыть этот аудиовход. Проверь, что DAW отдаёт звук в выбранное устройство.');
+      setStudioOn(false);
+    }
+  };
+
+  const copyLink = async () => {
+    await navigator.clipboard.writeText(window.location.href);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  if (phase === 'lobby') {
+    return (
+      <div className="screen">
+        <h1>Созвон</h1>
+        <p className="muted">Создай комнату и отправь ссылку — собеседник просто откроет её в браузере.</p>
+        <button className="primary" onClick={createRoom}>Создать комнату</button>
+        <p className="muted small">
+          Или открой свой постоянный адрес — например <code>/myroom</code>. Имя комнаты и есть ссылка.
+        </p>
+      </div>
+    );
+  }
+
+  if (phase === 'knocking') {
+    return (
+      <div className="screen">
+        <h1>Стучимся…</h1>
+        <p className="muted">
+          В комнате «{room}» уже кто-то есть. Ждём, пока тебя впустят — страницу закрывать не надо.
+        </p>
+      </div>
+    );
+  }
+
+  if (phase === 'denied') {
+    return (
+      <div className="screen">
+        <h1>Не впустили</h1>
+        <p className="muted">{error}</p>
+        <button className="primary" onClick={() => window.location.reload()}>Постучаться снова</button>
+      </div>
+    );
+  }
+
+  if (phase === 'error' || phase === 'full') {
+    return (
+      <div className="screen">
+        <h1>{phase === 'full' ? 'Комната занята' : 'Не получилось'}</h1>
+        <p className="muted">{error}</p>
+        <button className="primary" onClick={() => (window.location.pathname = '/')}>На главную</button>
+      </div>
+    );
+  }
+
+  const overlayTitle =
+    phase === 'connecting' ? 'Подключаюсь…'
+    : phase === 'reconnecting' ? 'Связь прервалась — переподключаюсь…'
+    : 'Ждём собеседника';
+
+  // Whatever is being shared takes the big frame; faces move to a strip.
+  const screenOnStage = remoteScreen || sharing;
+  const floorHeldByOther = floor !== null && floor !== selfId;
+  const tiles = peers.length;
+  // Square-ish on a wide screen; taller than wide on a phone, where columns
+  // turn faces into slivers.
+  const columns = portrait
+    ? (tiles <= 2 ? 1 : 2)
+    : (tiles <= 1 ? 1 : tiles <= 4 ? 2 : 3);
+
+  return (
+    <div className="call">
+      <div className="stage">
+        {!screenOnStage && (
+          <div className="grid" style={{ gridTemplateColumns: `repeat(${columns}, 1fr)` }}>
+            {peers.map((id) => (
+              <PeerTile key={id} peerId={id} rtc={rtcRef.current} speaking={floor === id} cameraOff={camerasOff.includes(id)} />
+            ))}
+          </div>
+        )}
+        {screenOnStage && (
+          <div className="strip">
+            {peers.map((id) => (
+              <PeerTile key={id} peerId={id} rtc={rtcRef.current} speaking={floor === id} cameraOff={camerasOff.includes(id)} small />
+            ))}
+          </div>
+        )}
+        {remoteScreen && <video ref={remoteScreenRef} autoPlay playsInline className="screen" />}
+        {sharing && !remoteScreen && (
+          <video ref={screenPreviewRef} autoPlay playsInline muted className="screen" />
+        )}
+        {(sharing || studioOn) && (
+          <div className="badge">
+            <span>
+              {sharing && studioOn ? 'Экран + студийный звук' : sharing ? 'Ты показываешь экран' : 'Студийный звук идёт'}
+            </span>
+            {studioOn && (
+              <span className="meter badge-meter">
+                <span className="meter-fill" style={{ width: `${Math.min(100, liveLevel * 140)}%` }} />
+              </span>
+            )}
+          </div>
+        )}
+        {studioOn && silentTooLong && (
+          <div className="warn">Студийный звук включён, но сигнала нет уже несколько секунд</div>
+        )}
+        {floorBusy && <div className="warn">Сейчас играет другой участник — дождись, пока он закончит</div>}
+        {remoteMusic && (
+          <div className="music-bar">
+            <span>🎧 Студийный звук участника</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={musicVolume}
+              onChange={(e) => setMusicVolume(Number(e.target.value))}
+              aria-label="Громкость студийного звука"
+            />
+          </div>
+        )}
+        {isHost && knockFrom && (
+          <div className="knock">
+            <p>Кто-то хочет войти в комнату</p>
+            <div className="knock-actions">
+              <button className="primary" onClick={() => answerKnock(true)}>Впустить</button>
+              <button className="danger" onClick={() => answerKnock(false)}>Не пускать</button>
+            </div>
+          </div>
+        )}
+        {phase !== 'in-call' && (
+          <div className="overlay">
+            <h2>{overlayTitle}</h2>
+            <p className="muted">
+              {phase === 'reconnecting' ? 'Страницу обновлять не нужно, вернёмся сами' : `Комната «${room}»`}
+            </p>
+            <button onClick={copyLink}>{copied ? 'Ссылка скопирована' : 'Скопировать ссылку'}</button>
+          </div>
+        )}
+        <video ref={localRef} autoPlay playsInline muted className="local" />
+      </div>
+
+      {/* Remote studio feed: audio only, never muted by the video element. */}
+      <audio ref={musicRef} autoPlay />
+
+      {studioPanel && !studioOn && (
+        <div className="studio-panel">
+          <p className="muted small">
+            Выбери вход, в который DAW отдаёт звук. Запусти воспроизведение — полоска ниже
+            должна двигаться. Обработка голоса отключена, звук идёт в стерео 256 кбит/с.
+          </p>
+          <select
+            value={studioDevice}
+            onChange={(e) => {
+              setStudioDevice(e.target.value);
+              void startPreview(e.target.value);
+            }}
+          >
+            {inputs.map((d) => (
+              <option key={d.deviceId} value={d.deviceId}>
+                {d.label || 'Аудиовход'}
+              </option>
+            ))}
+          </select>
+
+          <div className="meter" aria-label="Уровень сигнала">
+            <div className="meter-fill" style={{ width: `${Math.min(100, previewLevel * 140)}%` }} />
+          </div>
+          <p className="muted small">
+            {previewLevel > SILENCE_LEVEL
+              ? 'Сигнал есть — можно включать.'
+              : 'Сигнала нет. Проверь, что DAW играет и её выход идёт в это устройство. Если ты сам перестал слышать звук — выбери в DAW не BlackHole напрямую, а Multi-Output Device.'}
+          </p>
+
+          <div className="studio-actions">
+            <button className="primary" onClick={toggleStudio}>Включить</button>
+            <button onClick={() => setStudioPanel(false)}>Отмена</button>
+          </div>
+        </div>
+      )}
+
+      <div className="controls">
+        <button onClick={toggleMic} className={micOn ? '' : 'off'}>
+          {micOn ? 'Микрофон вкл' : 'Микрофон выкл'}
+        </button>
+        <button onClick={toggleCam} className={camOn ? '' : 'off'}>
+          {camOn ? 'Камера вкл' : 'Камера выкл'}
+        </button>
+        {canShareScreen && (
+          <button onClick={toggleShare} className={sharing ? 'off' : ''}>
+            {sharing ? 'Остановить показ' : 'Показать экран'}
+          </button>
+        )}
+        <button
+          onClick={studioOn ? toggleStudio : openStudioPanel}
+          className={studioOn ? 'off' : ''}
+          disabled={!studioOn && floorHeldByOther}
+          title={floorHeldByOther ? 'Сейчас играет другой участник' : undefined}
+        >
+          {studioOn ? 'Закончить и передать слово'
+            : floorHeldByOther ? 'Играет другой'
+            : 'Взять слово (студийный звук)'}
+        </button>
+        <button onClick={copyLink}>{copied ? 'Скопировано' : 'Ссылка'}</button>
+        <button onClick={hangUp} className="danger">Выйти</button>
+      </div>
+      {shareError && <p className="muted small">{shareError}</p>}
+    </div>
+  );
+}
