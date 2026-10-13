@@ -45,12 +45,15 @@ const STUDIO_BITRATE = 256000;
  * a real call died on 09.10, with nothing in the client noticing. So watch the
  * transports themselves, by state and by whether bytes still arrive.
  */
-const ICE_DISCONNECT_GRACE_MS = 6000; // ICE often recovers on its own; give it a moment
+const ICE_DISCONNECT_GRACE_MS = 20000; // ICE recovers on its own more often than not -- 6s was too trigger-happy
 const INBOUND_POLL_MS = 3000;
-// Five quiet polls (~15s). A disabled camera or a muted mic still sends frames,
-// so fifteen seconds of zero inbound RTP while "connected" is a dead path, not
-// a quiet room.
-const INBOUND_STARVED_TICKS = 5;
+// Ten quiet polls (~30s). Long on purpose: tearing the session down is the
+// expensive answer, and the cheap failure mode -- declaring a path dead while
+// the other side is merely between reconnects -- costs everyone in the room a
+// rebuild. Seen live on 09.10: a guest on a flaky VPN reconnected every ~28s,
+// and the host's watchdog read the resulting silence as its own path dying and
+// tore the host's session down too, which is a feedback loop, not a recovery.
+const INBOUND_STARVED_TICKS = 10;
 
 /**
  * Single place that narrows an unknown value to a source. It exists because the
@@ -118,6 +121,7 @@ export class WebRTC {
   private iceGraceTimer: number | null = null;
   private inboundTimer: number | null = null;
   private lastInboundBytes = 0;
+  private watchedConsumers = 0;
   private starvedTicks = 0;
 
   getLocalStream(): MediaStream | null {
@@ -628,8 +632,19 @@ export class WebRTC {
     if (!transport || this.consumers.size === 0) {
       this.starvedTicks = 0;
       this.lastInboundBytes = 0;
+      this.watchedConsumers = 0;
       return;
     }
+
+    // Someone joined or left: the byte total is about to jump or drop for
+    // reasons that say nothing about our own path. Start the count over.
+    if (this.consumers.size !== this.watchedConsumers) {
+      this.watchedConsumers = this.consumers.size;
+      this.starvedTicks = 0;
+      this.lastInboundBytes = 0;
+      return;
+    }
+
     let bytes = 0;
     try {
       const report = await transport.getStats();
@@ -647,8 +662,14 @@ export class WebRTC {
       this.starvedTicks = 0;
       return;
     }
+    // Never judge a path that has not yet delivered a single byte: that is a
+    // stream still being set up, or a peer who has not started sending.
+    if (this.lastInboundBytes === 0) {
+      this.starvedTicks = 0;
+      return;
+    }
     if (++this.starvedTicks >= INBOUND_STARVED_TICKS) {
-      this.reportMediaFailure('no inbound media for ~15s');
+      this.reportMediaFailure('no inbound media for ~30s');
     }
   }
 
@@ -663,6 +684,7 @@ export class WebRTC {
     }
     this.starvedTicks = 0;
     this.lastInboundBytes = 0;
+    this.watchedConsumers = 0;
   }
 
   private notifyFor(source: MediaSource): void {
