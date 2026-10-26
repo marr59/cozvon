@@ -655,9 +655,6 @@ export default function App() {
         <h1>Созвон</h1>
         <p className="muted">Создай комнату и отправь ссылку — собеседник просто откроет её в браузере.</p>
         <button className="primary" onClick={createRoom}>Создать комнату</button>
-        <p className="muted small">
-          Или открой свой постоянный адрес — например <code>/myroom</code>. Имя комнаты и есть ссылка.
-        </p>
       </div>
     );
   }
