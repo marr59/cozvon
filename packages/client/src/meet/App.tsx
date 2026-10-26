@@ -11,14 +11,52 @@ type Phase =
   | 'in-call'
   | 'reconnecting'
   | 'full'
+  | 'replaced'
   | 'error';
 
 /**
- * The pass the server hands out on admission. Kept per room in sessionStorage
- * so the auto-reconnect does not make the host re-approve the same guest every
- * time a flaky network drops the socket.
+ * Who this browser is, across tabs and reloads. The server seats people by
+ * socket, so without this a link tapped again from Telegram after a drop
+ * arrived as a stranger: it knocked, got let in, and sat down next to its own
+ * ghost. With a stable id the server recognises the browser and hands it its
+ * old seat. localStorage so it survives the tab; sessionStorage only when
+ * localStorage is unavailable (some private modes).
+ */
+const IDENTITY_KEY = 'meet_identity';
+
+function storage(): Storage {
+  try {
+    localStorage.setItem('meet_probe', '1');
+    localStorage.removeItem('meet_probe');
+    return localStorage;
+  } catch {
+    return sessionStorage;
+  }
+}
+
+function identity(): string {
+  const store = storage();
+  let id = store.getItem(IDENTITY_KEY);
+  if (!id) {
+    id = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+    store.setItem(IDENTITY_KEY, id);
+  }
+  return id;
+}
+
+/**
+ * The pass the server hands out on admission. Kept per room so the
+ * auto-reconnect does not make the host re-approve the same guest every time
+ * a flaky network drops the socket. Lives next to the identity (browser-wide);
+ * the old per-tab copy is still read so a tab open across the upgrade keeps
+ * its approval.
  */
 const passKey = (room: string) => `meet_pass_${room}`;
+const readPass = (room: string): string | undefined =>
+  storage().getItem(passKey(room)) ?? sessionStorage.getItem(passKey(room)) ?? undefined;
+const savePass = (room: string, pass: string) => storage().setItem(passKey(room), pass);
 
 /**
  * Peak level of a stream, 0..1. Routing a DAW into a browser is the step people
@@ -203,7 +241,7 @@ export default function App() {
     connect();
     await waitFor('connected');
     if (leavingRef.current) return;
-    send({ type: 'join_call', room, pass: sessionStorage.getItem(passKey(room)) ?? undefined });
+    send({ type: 'join_call', room, pass: readPass(room), identity: identity() });
   }, [room]);
 
   const scheduleReconnect = useCallback(() => {
@@ -313,7 +351,7 @@ export default function App() {
           setSelfId(msg.peerId ?? null);
           selfIdRef.current = msg.peerId ?? null;
           setFloor(msg.floor ?? null);
-          if (typeof msg.pass === 'string') sessionStorage.setItem(passKey(room), msg.pass);
+          if (typeof msg.pass === 'string') savePass(room, msg.pass);
           // A reconnect is a new peerId, so the room has forgotten that this
           // camera is off. Say it again, or everyone sees a black tile.
           if (!camOnRef.current) send({ type: 'camera_state', on: false });
@@ -361,6 +399,17 @@ export default function App() {
         case 'call_error':
           setError(msg.message ?? 'Ошибка комнаты');
           setPhase('error');
+          break;
+        case 'replaced':
+          // This browser opened the room again somewhere else and that window
+          // took the seat. Go quiet here for good: no reconnect, no camera.
+          leavingRef.current = true;
+          if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+          current.cleanup();
+          streamRef.current?.getTracks().forEach((t) => t.stop());
+          disconnect();
+          setPhase('replaced');
           break;
       }
     });
@@ -630,6 +679,18 @@ export default function App() {
         <h1>Не впустили</h1>
         <p className="muted">{error}</p>
         <button className="primary" onClick={() => window.location.reload()}>Постучаться снова</button>
+      </div>
+    );
+  }
+
+  if (phase === 'replaced') {
+    return (
+      <div className="screen">
+        <h1>Звонок открыт в другом окне</h1>
+        <p className="muted">
+          Ты открыл эту же комнату ещё раз, и звонок продолжается там. Эту вкладку можно закрыть.
+        </p>
+        <button className="primary" onClick={() => window.location.reload()}>Вернуть звонок сюда</button>
       </div>
     );
   }

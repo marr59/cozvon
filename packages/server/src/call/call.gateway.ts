@@ -81,6 +81,15 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   private knocks = new Map<string, { room: string; timer: NodeJS.Timeout }>();
   /** room -> who currently holds the studio floor */
   private floors = new Map<string, Floor>();
+  /**
+   * peerId -> the browser it belongs to. A peerId is one socket; a browser
+   * that re-opens the room link (back from Telegram, a second tab, a reload
+   * that outran the reaper) gets a new peerId and, without this, a second seat
+   * next to its own ghost. The identity is a random id the client keeps in
+   * localStorage, so the same browser is recognised and REPLACES its previous
+   * seat instead of adding one.
+   */
+  private identities = new Map<string, string>();
 
   /**
    * Who is sitting with the camera off, per room. A disabled camera does not
@@ -132,6 +141,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.wsToPeer.delete(ws);
     this.peers.delete(peerId);
     this.missedPongs.delete(peerId);
+    this.identities.delete(peerId);
     this.clearKnock(peerId);
     this.removeFromRoom(peerId);
     this.mediasoup.cleanup(peerId);
@@ -160,16 +170,32 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.removeFromRoom(peerId);
     this.clearKnock(peerId);
 
+    const identity = typeof data?.identity === 'string' && data.identity.length <= 128 ? data.identity : null;
+    if (identity) this.identities.set(peerId, identity);
+
     const members = this.rooms.get(room) ?? new Set<string>();
+
+    // The same browser again. Its old seat is a ghost (the socket died without
+    // a close frame, or the old tab is still open and about to lose) -- take
+    // the seat over rather than add a second one, and do it before counting
+    // seats, because the ghost is what fills the room.
+    const stale = identity ? this.findSameBrowser(room, identity, peerId) : null;
+    let tookOverSeat = false;
+    if (stale) {
+      tookOverSeat = this.evictForReplacement(stale, peerId, room);
+    }
+
     if (members.size >= MAX_PEERS) {
       this.send(ws, { type: 'room_full', room });
       return;
     }
 
     // An empty room has no door: whoever arrives first holds it from now on.
+    // A browser that already had a seat is let straight back in: the identity
+    // match is the proof, the pass is only needed on a fresh browser.
     const roomPasses = this.passes.get(room);
     const pass = typeof data?.pass === 'string' ? data.pass : null;
-    const admitted = members.size === 0 || (pass !== null && roomPasses?.has(pass) === true);
+    const admitted = members.size === 0 || tookOverSeat || (pass !== null && roomPasses?.has(pass) === true);
 
     if (!admitted) {
       const hostId = this.hosts.get(room);
@@ -191,6 +217,56 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
 
     this.admit(ws, peerId, room, members);
+  }
+
+  /** Another peerId in (or knocking on) this room that belongs to the same browser. */
+  private findSameBrowser(room: string, identity: string, selfId: string): string | null {
+    for (const id of this.rooms.get(room) ?? []) {
+      if (id !== selfId && this.identities.get(id) === identity) return id;
+    }
+    for (const [id, knock] of this.knocks) {
+      if (id !== selfId && knock.room === room && this.identities.get(id) === identity) return id;
+    }
+    return null;
+  }
+
+  /**
+   * Push the previous seat of the same browser out so the new socket can take
+   * it. Returns true when the old peer actually held a seat (as opposed to
+   * merely knocking), i.e. the newcomer is already approved. The door and the
+   * floor are handled here rather than by removeFromRoom: the door stays with
+   * this browser instead of wandering to whoever else is in the room, and the
+   * floor is released because the music that justified it died with the old
+   * socket.
+   */
+  private evictForReplacement(stale: string, fresh: string, room: string): boolean {
+    const old = this.peers.get(stale);
+    if (old) this.send(old, { type: 'replaced' });
+
+    const wasKnocking = this.knocks.has(stale);
+    this.clearKnock(stale);
+
+    const members = this.rooms.get(room);
+    const hadSeat = members?.has(stale) === true;
+    if (hadSeat && members) {
+      members.delete(stale);
+      this.peerRoom.delete(stale);
+      this.camerasOff.get(room)?.delete(stale);
+      if (this.floors.get(room)?.peerId === stale) this.clearFloor(room);
+      if (this.hosts.get(room) === stale) this.hosts.set(room, fresh);
+      for (const otherId of members) {
+        const other = this.peers.get(otherId);
+        if (other) this.send(other, { type: 'peer_left', peerId: stale });
+      }
+      this.mediasoup.cleanup(stale);
+    }
+
+    // Close after the message so the old tab learns why; its disconnect finds
+    // nothing left to tear down.
+    this.identities.delete(stale);
+    if (old) old.close();
+    this.logger.log(`Peer ${fresh} replaces ${stale} in room "${room}" (${hadSeat ? 'seat' : wasKnocking ? 'knock' : 'none'})`);
+    return hadSeat;
   }
 
   /** Put a peer in the room for real and wire up both sides' media. */
