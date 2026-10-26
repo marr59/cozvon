@@ -643,8 +643,17 @@ export default function App() {
     }
   };
 
+  /**
+   * The link goes out with the two rules that matter, because the link alone
+   * gets tapped inside Telegram's own browser (which drops the call the moment
+   * the person goes back to the chat) and then re-tapped after every drop.
+   */
   const copyLink = async () => {
-    await navigator.clipboard.writeText(window.location.href);
+    await navigator.clipboard.writeText(
+      `Ссылка на созвон: ${window.location.href}\n` +
+      'Открой её в Safari или Chrome, не внутри Telegram. ' +
+      'Если связь пропала, ничего не нажимай, страница сама переподключится.',
+    );
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
