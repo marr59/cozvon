@@ -671,9 +671,11 @@ export default function App() {
    */
   const copyLink = async () => {
     await navigator.clipboard.writeText(
-      `Ссылка на созвон: ${window.location.href}\n` +
-      'Открой её в Safari или Chrome, не внутри Telegram. ' +
-      'Если связь пропала, ничего не нажимай, страница сама переподключится.',
+      `Го созвон!\n\n` +
+      `Я жду тебя в комнате:\n${window.location.href}\n\n` +
+      `⚠️ Важно: не открывай ссылку внутри Telegram.\n` +
+      `Скопируй её и вставь в любой браузер.\n\n` +
+      `Если связь прервётся — просто останься на странице, она восстановится сама.`,
     );
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
