@@ -49,7 +49,11 @@ button.danger { background: var(--danger); border-color: var(--danger); }
 button.off { color: var(--muted); border-style: dashed; }
 
 .call {
+  /* 100vh on a phone includes the strip under the browser's own toolbar, so
+   * the bottom row of buttons -- hang up among them -- sat just out of sight.
+   * dvh is the visible height; vh stays as the fallback for old browsers. */
   height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
 }
@@ -78,6 +82,10 @@ button.off { color: var(--muted); border-style: dashed; }
   border-radius: 12px;
   border: 1px solid var(--line);
   background: #000;
+  /* Own preview is a mirror, like every other call app: turn your head left
+   * and the picture turns left. Only this element -- the far side still gets
+   * the unmirrored stream, so text held up to the camera reads correctly. */
+  transform: scaleX(-1);
 }
 
 /*
@@ -310,15 +318,43 @@ video.screen {
 .controls {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 10px;
   justify-content: center;
   padding: 14px;
+  /* Keep the row clear of the iPhone home indicator. */
+  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   background: var(--panel);
   border-top: 1px solid var(--line);
 }
+
+/* Hang up: red, with the handset icon everyone recognises, never styled like
+ * the toggles around it. */
+.controls button.hangup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border-radius: 999px;
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 600;
+}
+.controls button.hangup:hover { background: #c9433e; border-color: #c9433e; }
+.controls button.hangup svg { flex: 0 0 auto; }
 
 @media (max-width: 640px) {
   .local { width: 34vw; }
   .remote.tucked { width: 34vw; bottom: calc(16px + 34vw * 0.75 + 12px); }
   .controls button { padding: 10px 12px; font-size: 14px; }
+  /* On a phone the hang-up gets its own full-width row at the very bottom,
+   * so it cannot hide among wrapped toggles or fall off the screen. */
+  .controls button.hangup {
+    order: 99;
+    flex: 1 0 100%;
+    justify-content: center;
+    padding: 12px 20px;
+    font-size: 16px;
+  }
 }

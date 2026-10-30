@@ -860,7 +860,17 @@ export default function App() {
             : 'Взять слово (студийный звук)'}
         </button>
         <button onClick={copyLink}>{copied ? 'Скопировано' : 'Ссылка'}</button>
-        <button onClick={hangUp} className="danger">Выйти</button>
+        {/* The one button people look for when they want out. Closing the tab
+         * also ends the call, but nobody should have to know that. */}
+        <button onClick={hangUp} className="hangup" aria-label="Завершить звонок" title="Завершить звонок">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.29-.7.29-.28 0-.53-.11-.71-.29L.29 13.08c-.18-.17-.29-.42-.29-.7 0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.7l-2.48 2.49c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.68-1.37-2.66-1.86-.33-.16-.56-.5-.56-.9V9.72C15.15 9.25 13.6 9 12 9z"
+            />
+          </svg>
+          <span>Завершить</span>
+        </button>
       </div>
       {shareError && <p className="muted small">{shareError}</p>}
     </div>
