@@ -71,22 +71,41 @@ button.off { color: var(--muted); border-style: dashed; }
   object-fit: cover;
 }
 
-.local {
+/*
+ * The small window in the corner. Portrait, the way a face fits, not the 4:3
+ * of the webcam. It holds either my own preview or, after a tap, the person I
+ * swapped places with; tapping it swaps back.
+ */
+.corner {
   position: absolute;
   right: 16px;
   bottom: 16px;
-  width: 22vw;
-  max-width: 220px;
-  aspect-ratio: 4 / 3;
-  object-fit: cover;
+  width: 17vw;
+  max-width: 170px;
+  aspect-ratio: 3 / 4;
   border-radius: 12px;
   border: 1px solid var(--line);
+  overflow: hidden;
   background: #000;
-  /* Own preview is a mirror, like every other call app: turn your head left
-   * and the picture turns left. Only this element -- the far side still gets
-   * the unmirrored stream, so text held up to the camera reads correctly. */
-  transform: scaleX(-1);
+  z-index: 2;
+  cursor: pointer;
 }
+.corner video,
+.corner .tile {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.corner .tile { border: 0; border-radius: 0; }
+.local { object-fit: cover; }
+
+/* Own preview is a mirror, like every other call app: turn your head left and
+ * the picture turns left. Only my own video -- the far side still gets the
+ * unmirrored stream, so text held up to the camera reads correctly. */
+.mirror { transform: scaleX(-1); }
+
+.tile.clickable { cursor: pointer; }
 
 /*
  * Screen sharing: the shared screen owns the big frame and the faces shrink
@@ -130,7 +149,6 @@ video.screen {
   font-weight: 600;
 }
 
-.local { z-index: 2; }
 
 /* Participants. With a screen on stage the faces drop to a strip along the
  * bottom; otherwise they share the frame in a square-ish grid. */
@@ -345,7 +363,7 @@ video.screen {
 .controls button.hangup svg { flex: 0 0 auto; }
 
 @media (max-width: 640px) {
-  .local { width: 34vw; }
+  .corner { width: 30vw; }
   .remote.tucked { width: 34vw; bottom: calc(16px + 34vw * 0.75 + 12px); }
   .controls button { padding: 10px 12px; font-size: 14px; }
   /* On a phone the hang-up gets its own full-width row at the very bottom,

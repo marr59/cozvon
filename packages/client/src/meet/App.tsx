@@ -132,27 +132,36 @@ const MAX_RETRY_MS = 10_000;
  * One participant's video. The stream object is owned by WebRTC and mutates as
  * tracks arrive, so the tile attaches it on every render rather than copying.
  */
-function PeerTile({ peerId, rtc, speaking, small, cameraOff }: {
+function PeerTile({ peerId, rtc, speaking, small, cameraOff, stream, mirrored, muted, onClick }: {
   peerId: string;
   rtc: WebRTC | null;
   speaking: boolean;
   small?: boolean;
   cameraOff?: boolean;
+  /** Own camera in a tile: the stream comes from the app, not from a peer. */
+  stream?: MediaStream | null;
+  mirrored?: boolean;
+  muted?: boolean;
+  onClick?: () => void;
 }) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
-    const stream = rtc?.peerStream(peerId);
+    const next = stream ?? rtc?.peerStream(peerId);
     // Only when it actually changed: assigning srcObject restarts decoding,
     // and this component re-renders whenever anything in the call does.
-    if (ref.current && stream && ref.current.srcObject !== stream) {
-      ref.current.srcObject = stream;
+    if (ref.current && next && ref.current.srcObject !== next) {
+      ref.current.srcObject = next;
     }
   });
   return (
-    <div className={`tile${small ? ' small' : ''}${speaking ? ' speaking' : ''}`}>
+    <div
+      className={`tile${small ? ' small' : ''}${speaking ? ' speaking' : ''}${onClick ? ' clickable' : ''}`}
+      onClick={onClick}
+      title={onClick ? 'Поменять местами' : undefined}
+    >
       {/* The element stays mounted with the camera off -- the voice comes out
           of it, and the cover is drawn on top rather than in its place. */}
-      <video ref={ref} autoPlay playsInline />
+      <video ref={ref} autoPlay playsInline muted={muted} className={mirrored ? 'mirror' : undefined} />
       {cameraOff && (
         <div className="tile-off">
           <span className="tile-off-icon">🎥</span>
@@ -191,6 +200,13 @@ export default function App() {
   const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
   const [portrait, setPortrait] = useState(() => window.innerHeight > window.innerWidth);
   const [liveStudioStream, setLiveStudioStream] = useState<MediaStream | null>(null);
+  /**
+   * Who sits in the small corner window. null = me, the usual way round. A
+   * peerId = we swapped: that person is in the corner and my own camera takes
+   * their place in the grid, for a close look at myself. Tap either window to
+   * swap back.
+   */
+  const [cornerPeer, setCornerPeer] = useState<string | null>(null);
 
   const rtcRef = useRef<WebRTC | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -512,7 +528,12 @@ export default function App() {
     const el = localRef.current;
     const stream = streamRef.current;
     if (el && stream && el.srcObject !== stream) el.srcObject = stream;
-  }, [phase]);
+  }, [phase, cornerPeer]);
+
+  // The person in the corner left: the corner is mine again.
+  useEffect(() => {
+    if (cornerPeer !== null && !peers.includes(cornerPeer)) setCornerPeer(null);
+  }, [peers, cornerPeer]);
 
   useEffect(() => {
     if (!studioPanel) stopPreview();
@@ -731,9 +752,29 @@ export default function App() {
       <div className="stage">
         {!screenOnStage && (
           <div className="grid" style={{ gridTemplateColumns: `repeat(${columns}, 1fr)` }}>
-            {peers.map((id) => (
-              <PeerTile key={id} peerId={id} rtc={rtcRef.current} speaking={floor === id} cameraOff={camerasOff.includes(id)} />
+            {peers.filter((id) => id !== cornerPeer).map((id) => (
+              <PeerTile
+                key={id}
+                peerId={id}
+                rtc={rtcRef.current}
+                speaking={floor === id}
+                cameraOff={camerasOff.includes(id)}
+                onClick={() => setCornerPeer(id)}
+              />
             ))}
+            {cornerPeer !== null && (
+              <PeerTile
+                key="self"
+                peerId="self"
+                rtc={null}
+                stream={streamRef.current}
+                mirrored
+                muted
+                speaking={false}
+                cameraOff={!camOn}
+                onClick={() => setCornerPeer(null)}
+              />
+            )}
           </div>
         )}
         {screenOnStage && (
@@ -795,7 +836,27 @@ export default function App() {
             <button onClick={copyLink}>{copied ? 'Ссылка скопирована' : 'Скопировать ссылку'}</button>
           </div>
         )}
-        <video ref={localRef} autoPlay playsInline muted className="local" />
+        {/* The small window: portrait, like a phone held upright. Shows me,
+            or -- after a swap -- the person whose place I took in the grid. */}
+        {cornerPeer !== null && !screenOnStage ? (
+          <div className="corner">
+            <PeerTile
+              peerId={cornerPeer}
+              rtc={rtcRef.current}
+              speaking={floor === cornerPeer}
+              cameraOff={camerasOff.includes(cornerPeer)}
+              onClick={() => setCornerPeer(null)}
+            />
+          </div>
+        ) : (
+          <div
+            className="corner"
+            onClick={() => { if (!screenOnStage && peers.length > 0) setCornerPeer(peers[0]); }}
+            title={peers.length > 0 ? 'Поменять местами' : undefined}
+          >
+            <video ref={localRef} autoPlay playsInline muted className="local mirror" />
+          </div>
+        )}
       </div>
 
       {/* Remote studio feed: audio only, never muted by the video element. */}
