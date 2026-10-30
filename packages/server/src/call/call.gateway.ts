@@ -10,6 +10,7 @@ import { WebSocket } from 'ws';
 import { Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { MediaSource, MediasoupService } from '../mediasoup/mediasoup.service';
 import { v4 as uuidv4 } from 'uuid';
+import { CallLog } from './call-log';
 
 /**
  * Seats per room. One vCPU shares this box with the battle, and every extra
@@ -100,6 +101,9 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
    */
   private camerasOff = new Map<string, Set<string>>();
 
+  /** One line per finished call for the owner's daily report. */
+  private readonly callLog = new CallLog();
+
   constructor(private readonly mediasoup: MediasoupService) {}
 
   onModuleInit() {
@@ -127,11 +131,15 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
-  handleConnection(ws: WebSocket) {
+  // The second argument is the HTTP upgrade request (platform-ws passes it
+  // through); it carries the client's address, which the socket itself does
+  // not once nginx is in front.
+  handleConnection(ws: WebSocket, req?: { headers?: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string } }) {
     const peerId = uuidv4();
     this.peers.set(peerId, ws);
     this.wsToPeer.set(ws, peerId);
     this.missedPongs.set(peerId, 0);
+    this.callLog.connection(peerId, req);
     this.send(ws, { type: 'connected', peerId });
   }
 
@@ -141,9 +149,10 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.wsToPeer.delete(ws);
     this.peers.delete(peerId);
     this.missedPongs.delete(peerId);
-    this.identities.delete(peerId);
     this.clearKnock(peerId);
     this.removeFromRoom(peerId);
+    this.identities.delete(peerId);
+    this.callLog.forget(peerId);
     this.mediasoup.cleanup(peerId);
     this.logger.log(`Call peer disconnected: ${peerId}`);
   }
@@ -252,6 +261,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       members.delete(stale);
       this.peerRoom.delete(stale);
       this.camerasOff.get(room)?.delete(stale);
+      this.callLog.leave(room, stale, this.identities.get(stale) ?? null, members.size);
       if (this.floors.get(room)?.peerId === stale) this.clearFloor(room);
       if (this.hosts.get(room) === stale) this.hosts.set(room, fresh);
       for (const otherId of members) {
@@ -275,6 +285,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     members.add(peerId);
     this.rooms.set(room, members);
     this.peerRoom.set(peerId, room);
+    this.callLog.join(room, peerId, this.identities.get(peerId) ?? null, members.size);
 
     if (!this.hosts.has(room)) this.hosts.set(room, peerId);
 
@@ -430,6 +441,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     if (!members) return;
     members.delete(peerId);
     this.camerasOff.get(room)?.delete(peerId);
+    this.callLog.leave(room, peerId, this.identities.get(peerId) ?? null, members.size);
     if (members.size === 0) {
       // Nobody left: forget the room entirely, passes included, so a stale pass
       // cannot unlock a future call.
