@@ -10,6 +10,7 @@ type Phase =
   | 'waiting'
   | 'in-call'
   | 'reconnecting'
+  | 'peer-ended'
   | 'full'
   | 'replaced'
   | 'error';
@@ -398,7 +399,20 @@ export default function App() {
           current.removePeer(msg.peerId);
           setPeers(current.remotePeers());
           setKnockFrom(null);
-          setPhase(current.remotePeers().length > 0 ? 'in-call' : 'waiting');
+          if (current.remotePeers().length > 0) {
+            setPhase('in-call');
+          } else {
+            // The other side hung up and the room is empty. Leave the room on
+            // purpose so a later join on the same link cannot silently push our
+            // audio/video onto this still-open tab. The local media stream is
+            // kept alive (not stopped) so "Войти снова" reloads without asking
+            // for camera/mic permission a second time.
+            leavingRef.current = true;
+            if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = null;
+            disconnect();
+            setPhase('peer-ended');
+          }
           break;
         case 'room_full':
           // On a reconnect the server may not have reaped our previous socket
@@ -708,6 +722,18 @@ export default function App() {
         <h1>Не впустили</h1>
         <p className="muted">{error}</p>
         <button className="primary" onClick={() => window.location.reload()}>Постучаться снова</button>
+      </div>
+    );
+  }
+
+  if (phase === 'peer-ended') {
+    return (
+      <div className="screen">
+        <h1>Собеседник завершил звонок</h1>
+        <p className="muted">
+          Звонок окончен. Если хочешь продолжить — нажми «Войти снова».
+        </p>
+        <button className="primary" onClick={() => window.location.reload()}>Войти снова</button>
       </div>
     );
   }
