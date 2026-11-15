@@ -78,18 +78,30 @@ button.off { color: var(--muted); border-style: dashed; }
  */
 .corner {
   position: absolute;
-  right: 16px;
-  bottom: 16px;
-  width: 17vw;
-  max-width: 170px;
-  aspect-ratio: 3 / 4;
   border-radius: 12px;
   border: 1px solid var(--line);
   overflow: hidden;
   background: #000;
   z-index: 2;
-  cursor: pointer;
+  cursor: grab;
+  /* The window is dragged with a finger or the mouse: no page scroll, no text selection. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
+.corner.dragging {
+  cursor: grabbing;
+  opacity: 0.9;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+}
+/* Which corner it rests in (the choice is remembered per browser). */
+.corner-br { right: 16px; bottom: 16px; }
+.corner-bl { left: 16px; bottom: 16px; }
+.corner-tr { right: 16px; top: 16px; }
+.corner-tl { left: 16px; top: 16px; }
+/* Upright on a portrait screen (phone), a little wider than tall on a landscape one (desktop). */
+.corner-portrait { width: 17vw; max-width: 170px; aspect-ratio: 3 / 4; }
+.corner-landscape { width: 22vw; min-width: 180px; max-width: 280px; aspect-ratio: 4 / 3; }
 .corner video,
 .corner .tile {
   width: 100%;
@@ -363,7 +375,8 @@ video.screen {
 .controls button.hangup svg { flex: 0 0 auto; }
 
 @media (max-width: 640px) {
-  .corner { width: 30vw; }
+  .corner-portrait { width: 30vw; max-width: none; }
+  .corner-landscape { width: 38vw; min-width: 0; max-width: none; }
   .remote.tucked { width: 34vw; bottom: calc(16px + 34vw * 0.75 + 12px); }
   .controls button { padding: 10px 12px; font-size: 14px; }
   /* On a phone the hang-up gets its own full-width row at the very bottom,

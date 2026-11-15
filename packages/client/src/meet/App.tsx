@@ -129,6 +129,58 @@ const SILENCE_GRACE_MS = 6000;
 const FIRST_RETRY_MS = 500;
 const MAX_RETRY_MS = 10_000;
 
+/** The small own-preview window sits in one of the four corners, never mid-screen. */
+type CornerPos = 'tl' | 'tr' | 'bl' | 'br';
+const CORNER_KEY = 'meet_corner_pos';
+const CORNER_GAP = 16;
+function loadCornerPos(): CornerPos {
+  try {
+    const v = localStorage.getItem(CORNER_KEY);
+    if (v === 'tl' || v === 'tr' || v === 'bl' || v === 'br') return v;
+  } catch { /* storage blocked: default */ }
+  return 'br';
+}
+
+/**
+ * A short two-note bell for "someone is at the door". Browsers keep audio
+ * silent until the page has had a tap or a key press, so the context is
+ * created and resumed on the first gesture anywhere on the page (see the
+ * unlock effect); by the time a guest knocks the host has always touched the
+ * page at least once.
+ */
+let audioCtx: AudioContext | null = null;
+function ensureAudio(): AudioContext | null {
+  try {
+    const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    if (!audioCtx) audioCtx = new Ctor();
+    if (audioCtx.state === 'suspended') void audioCtx.resume();
+    return audioCtx;
+  } catch {
+    return null;
+  }
+}
+function playKnockChime() {
+  const ctx = ensureAudio();
+  if (!ctx || ctx.state !== 'running') return;
+  const t0 = ctx.currentTime + 0.02;
+  for (const [freq, delay] of [[880, 0], [1318.5, 0.22]] as const) {
+    for (const [mult, peak, type] of [[1, 0.26, 'sine'], [2, 0.07, 'triangle']] as const) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq * mult;
+      const t = t0 + delay;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(peak, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 1);
+    }
+  }
+}
+
 /**
  * One participant's video. The stream object is owned by WebRTC and mutates as
  * tracks arrive, so the tile attaches it on every render rather than copying.
@@ -208,7 +260,12 @@ export default function App() {
    * swap back.
    */
   const [cornerPeer, setCornerPeer] = useState<string | null>(null);
+  const [cornerPos, setCornerPos] = useState<CornerPos>(loadCornerPos);
 
+  const stageRef = useRef<HTMLDivElement>(null);
+  const cornerRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ id: number; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
+  const suppressClickRef = useRef(false);
   const rtcRef = useRef<WebRTC | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const localRef = useRef<HTMLVideoElement>(null);
@@ -544,6 +601,31 @@ export default function App() {
     if (el && stream && el.srcObject !== stream) el.srcObject = stream;
   }, [phase, cornerPeer]);
 
+  // Unlock audio on the first tap or key press anywhere, so the knock bell can play later.
+  useEffect(() => {
+    const unlock = () => { ensureAudio(); };
+    window.addEventListener('pointerdown', unlock);
+    window.addEventListener('keydown', unlock);
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Someone is at the door: ring now and again every few seconds until the host answers,
+  // and say so in the tab title in case the tab is not in front.
+  useEffect(() => {
+    if (!isHost || !knockFrom) return;
+    playKnockChime();
+    const timer = window.setInterval(playKnockChime, 5000);
+    const title = document.title;
+    document.title = '🔔 Хотят войти — ' + title;
+    return () => {
+      window.clearInterval(timer);
+      document.title = title;
+    };
+  }, [isHost, knockFrom]);
+
   // The person in the corner left: the corner is mine again.
   useEffect(() => {
     if (cornerPeer !== null && !peers.includes(cornerPeer)) setCornerPeer(null);
@@ -775,9 +857,80 @@ export default function App() {
     ? (tiles <= 2 ? 1 : 2)
     : (tiles <= 1 ? 1 : tiles <= 4 ? 2 : 3);
 
+  // Dragging the small window: it follows the pointer, and on release glides to
+  // the nearest of the four corners. A tap that did not move still swaps views.
+  function onCornerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return;
+    const el = cornerRef.current;
+    const stage = stageRef.current;
+    if (!el || !stage) return;
+    suppressClickRef.current = false;
+    const r = el.getBoundingClientRect();
+    const s = stage.getBoundingClientRect();
+    dragRef.current = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: r.left - s.left, oy: r.top - s.top, moved: false };
+    el.setPointerCapture(e.pointerId);
+  }
+  function onCornerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const d = dragRef.current;
+    const el = cornerRef.current;
+    const stage = stageRef.current;
+    if (!d || !el || !stage || d.id !== e.pointerId) return;
+    const dx = e.clientX - d.sx;
+    const dy = e.clientY - d.sy;
+    if (!d.moved) {
+      if (Math.hypot(dx, dy) < 8) return;
+      d.moved = true;
+      el.classList.add('dragging');
+    }
+    const s = stage.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    const x = Math.min(Math.max(d.ox + dx, 0), s.width - r.width);
+    const y = Math.min(Math.max(d.oy + dy, 0), s.height - r.height);
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    el.style.right = 'auto';
+    el.style.bottom = 'auto';
+  }
+  function onCornerUp(e: React.PointerEvent<HTMLDivElement>) {
+    const d = dragRef.current;
+    const el = cornerRef.current;
+    const stage = stageRef.current;
+    if (!d || !el || !stage || d.id !== e.pointerId) return;
+    dragRef.current = null;
+    try { el.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+    if (!d.moved) return;
+    suppressClickRef.current = true;
+    const s = stage.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    const cx = r.left - s.left + r.width / 2;
+    const cy = r.top - s.top + r.height / 2;
+    const pos = `${cy < s.height / 2 ? 't' : 'b'}${cx < s.width / 2 ? 'l' : 'r'}` as CornerPos;
+    const left = pos[1] === 'l' ? CORNER_GAP : s.width - r.width - CORNER_GAP;
+    const top = pos[0] === 't' ? CORNER_GAP : s.height - r.height - CORNER_GAP;
+    el.classList.remove('dragging');
+    el.style.transition = 'left .18s ease, top .18s ease';
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    window.setTimeout(() => {
+      el.style.transition = '';
+      el.style.left = '';
+      el.style.top = '';
+      el.style.right = '';
+      el.style.bottom = '';
+      setCornerPos(pos);
+      try { localStorage.setItem(CORNER_KEY, pos); } catch { /* storage blocked */ }
+    }, 200);
+  }
+  function onCornerClick() {
+    if (suppressClickRef.current) { suppressClickRef.current = false; return; }
+    if (screenOnStage) return;
+    if (cornerPeer !== null) setCornerPeer(null);
+    else if (peers.length > 0) setCornerPeer(peers[0]);
+  }
+
   return (
     <div className="call">
-      <div className="stage">
+      <div className="stage" ref={stageRef}>
         {!screenOnStage && (
           <div className="grid" style={{ gridTemplateColumns: `repeat(${columns}, 1fr)` }}>
             {peers.filter((id) => id !== cornerPeer).map((id) => (
@@ -864,27 +1017,31 @@ export default function App() {
             <button onClick={copyLink}>{copied ? 'Ссылка скопирована' : 'Скопировать ссылку'}</button>
           </div>
         )}
-        {/* The small window: portrait, like a phone held upright. Shows me,
-            or -- after a swap -- the person whose place I took in the grid. */}
-        {cornerPeer !== null && !screenOnStage ? (
-          <div className="corner">
+        {/* The small window. Upright like a phone on a portrait screen, wider than
+            tall on a desktop one. Shows me, or after a swap the person whose
+            place I took in the grid. Drag it to any of the four corners; a tap
+            swaps the views. */}
+        <div
+          ref={cornerRef}
+          className={`corner ${portrait ? 'corner-portrait' : 'corner-landscape'} corner-${cornerPos}`}
+          onPointerDown={onCornerDown}
+          onPointerMove={onCornerMove}
+          onPointerUp={onCornerUp}
+          onPointerCancel={onCornerUp}
+          onClick={onCornerClick}
+          title={peers.length > 0 ? 'Поменять местами, или перетащи в угол' : 'Перетащи в любой угол'}
+        >
+          {cornerPeer !== null && !screenOnStage ? (
             <PeerTile
               peerId={cornerPeer}
               rtc={rtcRef.current}
               speaking={floor === cornerPeer}
               cameraOff={camerasOff.includes(cornerPeer)}
-              onClick={() => setCornerPeer(null)}
             />
-          </div>
-        ) : (
-          <div
-            className="corner"
-            onClick={() => { if (!screenOnStage && peers.length > 0) setCornerPeer(peers[0]); }}
-            title={peers.length > 0 ? 'Поменять местами' : undefined}
-          >
+          ) : (
             <video ref={localRef} autoPlay playsInline muted className="local mirror" />
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* Remote studio feed: audio only, never muted by the video element. */}
