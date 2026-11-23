@@ -34,6 +34,22 @@ export const STUDIO_CONSTRAINTS: MediaTrackConstraints = {
   sampleRate: 48000,
 };
 
+/** Which way the camera in use points: at the person holding the phone, or away. */
+export type CameraFacing = 'user' | 'environment';
+
+/**
+ * Why a camera switch did not happen. Either way the call goes on:
+ * `no-second-camera` and `failed` leave the previous camera running, `lost`
+ * means it could not be reopened either and there is no picture until the
+ * next reconnect or reload.
+ */
+export class CameraSwitchError extends Error {
+  constructor(public readonly code: 'no-second-camera' | 'failed' | 'lost') {
+    super(`camera switch: ${code}`);
+    this.name = 'CameraSwitchError';
+  }
+}
+
 /** 256kbps stereo Opus -- transparent enough to judge a mix on. */
 const STUDIO_BITRATE = 256000;
 
@@ -100,6 +116,7 @@ export class WebRTC {
   }
 
   private localStream: MediaStream | null = null;
+  private facing: CameraFacing = 'user';
   private screenStream: MediaStream | null = null;
   private studioStream: MediaStream | null = null;
   private studioDeviceId: string | null = null;
@@ -321,6 +338,137 @@ export class WebRTC {
   /** Store the acquired camera+mic stream (for local preview) before producing. */
   setLocalStream(stream: MediaStream): void {
     this.localStream = stream;
+    // A phone says which way its camera points; a desktop webcam says nothing
+    // and is treated as facing the user.
+    const facing = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
+    this.facing = facing === 'environment' ? 'environment' : 'user';
+  }
+
+  /** Which way the camera currently being sent points. */
+  cameraFacing(): CameraFacing {
+    return this.facing;
+  }
+
+  private async openCamera(video: MediaTrackConstraints): Promise<MediaStreamTrack> {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video });
+    const [track] = stream.getVideoTracks();
+    if (!track) throw new Error('no video track');
+    return track;
+  }
+
+  /**
+   * Flip between the front and the back camera mid-call, so someone can show
+   * what is around them instead of turning the phone over and filming blind.
+   *
+   * The new track is swapped into the existing producer (replaceTrack), which
+   * needs no renegotiation: the far side keeps the same consumer and the same
+   * track object and simply starts getting the other camera's frames. The mic
+   * is not touched at all.
+   *
+   * The old camera is stopped BEFORE the new one is opened. Phones generally
+   * cannot run two captures at once -- Android Chrome fails the second with
+   * NotReadableError, iOS Safari silently mutes the first -- so "open, then
+   * swap" only works on desktops. The price is that a failed switch has to
+   * reopen the previous camera, which is what the fallback below does.
+   *
+   * Returns the new local stream (a new object, so previews re-attach), or
+   * throws CameraSwitchError with the previous camera back in place.
+   */
+  async switchCamera(): Promise<MediaStream> {
+    const stream = this.localStream;
+    const oldTrack = stream?.getVideoTracks()[0];
+    if (!stream || !oldTrack) throw new CameraSwitchError('failed');
+
+    let cameras: MediaDeviceInfo[] = [];
+    try {
+      cameras = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    } catch { /* treated as "no second camera" below */ }
+    if (cameras.length < 2) throw new CameraSwitchError('no-second-camera');
+
+    const previousFacing = this.facing;
+    const previousDeviceId = oldTrack.getSettings().deviceId;
+    const wasEnabled = oldTrack.enabled;
+    const target: CameraFacing = previousFacing === 'user' ? 'environment' : 'user';
+
+    oldTrack.stop();
+
+    let fresh: MediaStreamTrack | null = null;
+    let facing: CameraFacing = target;
+    try {
+      // `exact`, or a phone is free to hand back the camera it already had.
+      fresh = await this.openCamera({ facingMode: { exact: target } });
+    } catch (e) {
+      // No camera with that facing: a desktop with two webcams, where facing
+      // means nothing. Take the next device in the list instead. Only for
+      // "no such camera" -- a camera that exists but would not start is a
+      // failure to report, not a cue to grab some other lens.
+      const unmatched = ['OverconstrainedError', 'NotFoundError', 'TypeError'].includes((e as Error)?.name);
+      const at = cameras.findIndex((c) => c.deviceId === previousDeviceId);
+      const next = cameras[(at + 1) % cameras.length];
+      if (unmatched && next?.deviceId && next.deviceId !== previousDeviceId) {
+        try {
+          fresh = await this.openCamera({ deviceId: { exact: next.deviceId } });
+          const reported = fresh.getSettings().facingMode;
+          facing = reported === 'environment' || (!reported && /back|rear|environment|задн|тыл/i.test(next.label))
+            ? 'environment'
+            : 'user';
+        } catch { /* fall through to restoring the previous camera */ }
+      }
+    }
+
+    if (!fresh) {
+      let restored: MediaStreamTrack | null = null;
+      for (const constraints of [
+        previousDeviceId ? { deviceId: { exact: previousDeviceId } } : null,
+        { facingMode: previousFacing },
+        {},
+      ] as (MediaTrackConstraints | null)[]) {
+        if (!constraints || restored) continue;
+        try { restored = await this.openCamera(constraints); } catch { /* try the looser one */ }
+      }
+      // Nothing opens: the dead track stays in the stream on purpose, the
+      // next reconnect sees it ended and re-acquires the camera from scratch.
+      if (!restored) throw new CameraSwitchError('lost');
+      await this.installCameraTrack(stream, restored, wasEnabled);
+      throw new CameraSwitchError('failed');
+    }
+
+    await this.installCameraTrack(stream, fresh, wasEnabled);
+    this.facing = facing;
+    return this.localStream ?? stream;
+  }
+
+  /** Put a new camera track on the wire and into the local stream. */
+  private async installCameraTrack(previous: MediaStream, track: MediaStreamTrack, enabled: boolean): Promise<void> {
+    // "Camera off" is a disabled track, and that survives a switch.
+    track.enabled = enabled;
+    // A new stream object rather than add/removeTrack on the old one: every
+    // <video> showing it re-attaches, which Safari needs to pick up the swap.
+    this.localStream = new MediaStream([...previous.getAudioTracks(), track]);
+
+    const producer = this.producers.get('video_camera');
+    if (!producer || producer.closed) return; // between sessions; the next startProducing sends it
+    try {
+      await producer.replaceTrack({ track });
+      // mediasoup-client switches a replaced track back on whenever the
+      // producer is not paused, and "camera off" here is a disabled track on
+      // a running producer -- so say it again, or flipping the camera while
+      // it is off would quietly put the person back on air.
+      track.enabled = enabled;
+    } catch (e) {
+      // The seamless path failed; send it as a fresh producer instead. The
+      // server replaces the old one and the others re-consume -- a visible
+      // blink, but the picture comes back.
+      console.warn('[WebRTC] replaceTrack failed, re-producing the camera', e);
+      const transport = this.sendTransport;
+      try {
+        if (transport && !transport.closed) await this.produceTrack(transport, track, 'camera');
+      } catch (e2) {
+        // Nothing more to try on this wiring; the media watchdog or the next
+        // reconnect rebuilds it from the local stream, which is already right.
+        console.warn('[WebRTC] re-producing the camera failed', e2);
+      }
+    }
   }
 
   /** Produce the already-acquired local stream (call AFTER matched). */

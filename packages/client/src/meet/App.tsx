@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { asMediaSource, STUDIO_CONSTRAINTS, WebRTC } from '../webrtc';
+import { asMediaSource, CameraFacing, CameraSwitchError, STUDIO_CONSTRAINTS, WebRTC } from '../webrtc';
 import { connect, disconnect, onMessage, onUnexpectedClose, send, waitFor } from './signaling';
 
 type Phase =
@@ -239,6 +239,12 @@ export default function App() {
   const [maxPeers, setMaxPeers] = useState(0);
   /** 'left' = they hung up; 'gone' = their connection dropped and never came back. */
   const [endedWhy, setEndedWhy] = useState<'left' | 'gone'>('left');
+  const [cameraCount, setCameraCount] = useState(0);
+  const [facing, setFacing] = useState<CameraFacing>('user');
+  const [switching, setSwitching] = useState(false);
+  const [camNotice, setCamNotice] = useState('');
+  /** Bumped whenever the local stream object is replaced, so previews re-attach. */
+  const [streamVersion, setStreamVersion] = useState(0);
   const [remoteScreen, setRemoteScreen] = useState(false);
   const [shareError, setShareError] = useState('');
   const [studioOn, setStudioOn] = useState(false);
@@ -286,6 +292,18 @@ export default function App() {
   const awayTimerRef = useRef<number | null>(null);
   /** Until when a peer_joined is someone coming back rather than someone new. */
   const returnExpectedUntilRef = useRef(0);
+  const switchJobRef = useRef<Promise<void> | null>(null);
+  const camNoticeTimerRef = useRef<number | null>(null);
+
+  /** How many cameras the device has -- the switch button only makes sense with two. */
+  const refreshCameras = useCallback(async () => {
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      setCameraCount(all.filter((d) => d.kind === 'videoinput').length);
+    } catch {
+      setCameraCount(0);
+    }
+  }, []);
 
   const clearAwayTimer = useCallback(() => {
     if (awayTimerRef.current !== null) window.clearTimeout(awayTimerRef.current);
@@ -323,6 +341,11 @@ export default function App() {
     if (!rtc) return;
     rtc.resetTransports();
 
+    // A camera switch in flight has the old track stopped and the new one not
+    // yet in place; judging the stream now would read that as a dead camera.
+    if (switchJobRef.current) await switchJobRef.current;
+    if (leavingRef.current) return;
+
     // A long call can outlive its capture: sleeping the laptop, unplugging a
     // webcam or an OS-level camera reset leaves the tracks "ended", and
     // producing from a dead track throws. Re-acquire only when that happened,
@@ -334,6 +357,8 @@ export default function App() {
         const fresh = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
         streamRef.current = fresh;
         rtc.setLocalStream(fresh);
+        setFacing(rtc.cameraFacing());
+        setStreamVersion((v) => v + 1);
         if (localRef.current) localRef.current.srcObject = fresh;
       } catch {
         setError('Камера или микрофон пропали. Обнови страницу и разреши доступ.');
@@ -375,7 +400,10 @@ export default function App() {
     const rtc = new WebRTC({ send, waitFor });
     rtc.setLocalStream(stream);
     rtcRef.current = rtc;
+    setFacing(rtc.cameraFacing());
     if (localRef.current) localRef.current.srcObject = stream;
+    // Permission is granted now, so the device list is complete.
+    void refreshCameras();
 
     rtc.onRemoteChange(() => setPeers(rtc.remotePeers()));
 
@@ -535,7 +563,7 @@ export default function App() {
     onUnexpectedClose(() => scheduleReconnect());
 
     await openSession();
-  }, [openSession, scheduleReconnect, clearAwayTimer, endCall]);
+  }, [openSession, scheduleReconnect, refreshCameras, clearAwayTimer, endCall]);
 
   useEffect(() => {
     if (room) void start();
@@ -551,13 +579,18 @@ export default function App() {
     const onVisible = () => { if (document.visibilityState === 'visible') hurry(); };
     window.addEventListener('online', hurry);
     document.addEventListener('visibilitychange', onVisible);
+    // Plugging a webcam in or out changes whether there is anything to switch to.
+    const onDevices = () => void refreshCameras();
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDevices);
 
     return () => {
       leavingRef.current = true;
       window.removeEventListener('online', hurry);
       document.removeEventListener('visibilitychange', onVisible);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDevices);
       if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
       if (awayTimerRef.current !== null) window.clearTimeout(awayTimerRef.current);
+      if (camNoticeTimerRef.current !== null) window.clearTimeout(camNoticeTimerRef.current);
       rtcRef.current?.cleanup();
       disconnect();
     };
@@ -609,15 +642,16 @@ export default function App() {
   }, [musicVolume, remoteMusic]);
 
   /**
-   * Own preview, re-attached whenever the element may have changed: a phase
-   * screen that returns early destroys it, and a swap with the corner unmounts
-   * it. Attaching once at startup left a black square of oneself.
+   * Own preview, re-attached whenever the element or the stream may have
+   * changed: a phase screen that returns early destroys the element, a swap
+   * with the corner unmounts it, and a camera switch replaces the stream
+   * object. Attaching once at startup left a black square of oneself.
    */
   useEffect(() => {
     const el = localRef.current;
     const stream = streamRef.current;
     if (el && stream && el.srcObject !== stream) el.srcObject = stream;
-  }, [phase, cornerPeer]);
+  }, [phase, cornerPeer, streamVersion]);
 
   // Unlock audio on the first tap or key press anywhere, so the join bell can play later.
   useEffect(() => {
@@ -679,6 +713,47 @@ export default function App() {
     // Turning the camera off does not stop the video -- the far side would see
     // black frames and no reason for them. Tell the room.
     send({ type: 'camera_state', on: next });
+  };
+
+  const showCamNotice = (text: string) => {
+    setCamNotice(text);
+    if (camNoticeTimerRef.current !== null) window.clearTimeout(camNoticeTimerRef.current);
+    camNoticeTimerRef.current = window.setTimeout(() => {
+      camNoticeTimerRef.current = null;
+      setCamNotice('');
+    }, 5000);
+  };
+
+  /**
+   * Front camera <-> back camera, without leaving the call. Whatever happens
+   * here the call itself is not touched: on any failure the previous camera
+   * is put back and the person is told in one line.
+   */
+  const switchCamera = () => {
+    const rtc = rtcRef.current;
+    if (!rtc || switchJobRef.current) return;
+    setCamNotice('');
+    setSwitching(true);
+    switchJobRef.current = (async () => {
+      try {
+        streamRef.current = await rtc.switchCamera();
+      } catch (e) {
+        // The previous camera was reopened as a new track: follow it.
+        streamRef.current = rtc.getLocalStream() ?? streamRef.current;
+        const code = e instanceof CameraSwitchError ? e.code : 'failed';
+        showCamNotice(
+          code === 'no-second-camera' ? 'Вторая камера не найдена'
+          : code === 'lost' ? 'Камера не открылась. Обнови страницу, чтобы вернуть видео.'
+          : 'Не получилось переключить камеру — осталась прежняя',
+        );
+      } finally {
+        setFacing(rtc.cameraFacing());
+        setStreamVersion((v) => v + 1);
+        setSwitching(false);
+        switchJobRef.current = null;
+        void refreshCameras();
+      }
+    })();
   };
 
   const canShareScreen = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
@@ -844,6 +919,10 @@ export default function App() {
     phase === 'reconnecting' ? 'Страницу обновлять не нужно, вернёмся сами'
     : phase === 'peer-away' ? 'Оставайся на странице — он вернётся сам, как только связь восстановится'
     : `Комната «${room}»`;
+  // Own picture is a mirror only for the front camera: with the back one a
+  // mirrored preview pans the wrong way and shows text backwards.
+  const mirrorSelf = facing !== 'environment';
+  const sessionBusy = phase === 'connecting' || phase === 'reconnecting';
 
   // Whatever is being shared takes the big frame; faces move to a strip.
   const screenOnStage = remoteScreen || sharing;
@@ -947,7 +1026,7 @@ export default function App() {
                 peerId="self"
                 rtc={null}
                 stream={streamRef.current}
-                mirrored
+                mirrored={mirrorSelf}
                 muted
                 speaking={false}
                 cameraOff={!camOn}
@@ -997,6 +1076,7 @@ export default function App() {
             />
           </div>
         )}
+        {camNotice && <div className="warn cam-notice" role="status">{camNotice}</div>}
         {phase !== 'in-call' && (
           <div className="overlay">
             <h2>{overlayTitle}</h2>
@@ -1026,7 +1106,7 @@ export default function App() {
               cameraOff={camerasOff.includes(cornerPeer)}
             />
           ) : (
-            <video ref={localRef} autoPlay playsInline muted className="local mirror" />
+            <video ref={localRef} autoPlay playsInline muted className={mirrorSelf ? 'local mirror' : 'local'} />
           )}
         </div>
       </div>
@@ -1077,6 +1157,25 @@ export default function App() {
         <button onClick={toggleCam} className={camOn ? '' : 'off'}>
           {camOn ? 'Камера вкл' : 'Камера выкл'}
         </button>
+        {/* Only where there is something to switch to: a phone, or a desktop
+            with a second webcam. */}
+        {cameraCount > 1 && (
+          <button
+            onClick={switchCamera}
+            className="switch-cam"
+            disabled={switching || sessionBusy}
+            aria-label="Сменить камеру"
+            title={facing === 'environment' ? 'Переключить на фронтальную камеру' : 'Переключить на заднюю камеру'}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M20 5h-3.17l-1.84-2H9.01L7.17 5H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm-8 13c-2.76 0-5-2.24-5-5H5l2.5-2.5L10 13H8c0 2.21 1.79 4 4 4 .58 0 1.13-.13 1.62-.35l.74.74c-.71.37-1.5.61-2.36.61zm4.5-2.5L14 13h2c0-2.21-1.79-4-4-4-.58 0-1.13.13-1.62.35l-.74-.73C10.35 8.24 11.14 8 12 8c2.76 0 5 2.24 5 5h2l-2.5 2.5z"
+              />
+            </svg>
+            <span>{switching ? 'Переключаю…' : 'Сменить камеру'}</span>
+          </button>
+        )}
         {canShareScreen && (
           <button onClick={toggleShare} className={sharing ? 'off' : ''}>
             {sharing ? 'Остановить показ' : 'Показать экран'}

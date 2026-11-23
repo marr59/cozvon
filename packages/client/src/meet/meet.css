@@ -311,6 +311,16 @@ video.screen {
   .music-bar input[type='range'] { width: 80px; }
 }
 
+/* One-line word about the camera switch. Above the overlay: the camera can be
+ * flipped while still waiting for the other side, and a notice behind the
+ * overlay is a notice nobody reads. */
+.warn.cam-notice {
+  top: 96px;
+  z-index: 5;
+  max-width: calc(100% - 32px);
+  text-align: center;
+}
+
 .overlay {
   position: absolute;
   z-index: 4;
@@ -338,6 +348,16 @@ video.screen {
   background: var(--panel);
   border-top: 1px solid var(--line);
 }
+
+/* Front/back camera switch: an icon next to the words, like the hang-up. */
+.controls button.switch-cam {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.controls button.switch-cam svg { flex: 0 0 auto; }
+.controls button:disabled { opacity: 0.55; cursor: default; }
+.controls button:disabled:hover { border-color: var(--line); }
 
 /* Hang up: red, with the handset icon everyone recognises, never styled like
  * the toggles around it. */
