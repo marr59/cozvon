@@ -3,12 +3,11 @@ import { asMediaSource, STUDIO_CONSTRAINTS, WebRTC } from '../webrtc';
 import { connect, disconnect, onMessage, onUnexpectedClose, send, waitFor } from './signaling';
 
 type Phase =
-  | 'lobby'
+  | 'home'
   | 'connecting'
-  | 'knocking'
-  | 'denied'
   | 'waiting'
   | 'in-call'
+  | 'peer-away'
   | 'reconnecting'
   | 'peer-ended'
   | 'full'
@@ -18,9 +17,8 @@ type Phase =
 /**
  * Who this browser is, across tabs and reloads. The server seats people by
  * socket, so without this a link tapped again from Telegram after a drop
- * arrived as a stranger: it knocked, got let in, and sat down next to its own
- * ghost. With a stable id the server recognises the browser and hands it its
- * old seat. localStorage so it survives the tab; sessionStorage only when
+ * arrived as a stranger and sat down next to its own ghost. With a stable id
+ * the server recognises the browser and hands it its old seat. localStorage so it survives the tab; sessionStorage only when
  * localStorage is unavailable (some private modes).
  */
 const IDENTITY_KEY = 'meet_identity';
@@ -46,18 +44,6 @@ function identity(): string {
   }
   return id;
 }
-
-/**
- * The pass the server hands out on admission. Kept per room so the
- * auto-reconnect does not make the host re-approve the same guest every time
- * a flaky network drops the socket. Lives next to the identity (browser-wide);
- * the old per-tab copy is still read so a tab open across the upgrade keeps
- * its approval.
- */
-const passKey = (room: string) => `meet_pass_${room}`;
-const readPass = (room: string): string | undefined =>
-  storage().getItem(passKey(room)) ?? sessionStorage.getItem(passKey(room)) ?? undefined;
-const savePass = (room: string, pass: string) => storage().setItem(passKey(room), pass);
 
 /**
  * Peak level of a stream, 0..1. Routing a DAW into a browser is the step people
@@ -129,6 +115,21 @@ const SILENCE_GRACE_MS = 6000;
 const FIRST_RETRY_MS = 500;
 const MAX_RETRY_MS = 10_000;
 
+/**
+ * How long to hold the room for someone whose connection dropped. Their client
+ * reconnects by itself within seconds once the network is back, so the person
+ * still here should simply stay put -- but not forever: a tab left waiting in
+ * an empty room would put its camera and mic in front of whoever opens the
+ * link next.
+ */
+const PEER_RETURN_GRACE_MS = 90_000;
+
+/**
+ * A reconnect can find the room full for a moment (our own previous socket
+ * not yet reaped). Past this many tries it is not a moment: the seat is gone.
+ */
+const MAX_FULL_RETRIES = 6;
+
 /** The small own-preview window sits in one of the four corners, never mid-screen. */
 type CornerPos = 'tl' | 'tr' | 'bl' | 'br';
 const CORNER_KEY = 'meet_corner_pos';
@@ -142,11 +143,12 @@ function loadCornerPos(): CornerPos {
 }
 
 /**
- * A short two-note bell for "someone is at the door". Browsers keep audio
- * silent until the page has had a tap or a key press, so the context is
+ * A short two-note bell for "someone came in". Nobody is asked before a person
+ * joins, so this is how the people already in the room find out -- most of all
+ * the one who sent the link and went to another tab to wait. Browsers keep
+ * audio silent until the page has had a tap or a key press, so the context is
  * created and resumed on the first gesture anywhere on the page (see the
- * unlock effect); by the time a guest knocks the host has always touched the
- * page at least once.
+ * unlock effect).
  */
 let audioCtx: AudioContext | null = null;
 function ensureAudio(): AudioContext | null {
@@ -160,7 +162,7 @@ function ensureAudio(): AudioContext | null {
     return null;
   }
 }
-function playKnockChime() {
+function playJoinChime() {
   const ctx = ensureAudio();
   if (!ctx || ctx.state !== 'running') return;
   const t0 = ctx.currentTime + 0.02;
@@ -228,14 +230,15 @@ function PeerTile({ peerId, rtc, speaking, small, cameraOff, stream, mirrored, m
 
 export default function App() {
   const [room] = useState(roomFromUrl);
-  const [phase, setPhase] = useState<Phase>(room ? 'connecting' : 'lobby');
+  const [phase, setPhase] = useState<Phase>(room ? 'connecting' : 'home');
   const [error, setError] = useState('');
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
   const [copied, setCopied] = useState(false);
   const [sharing, setSharing] = useState(false);
-  const [isHost, setIsHost] = useState(false);
-  const [knockFrom, setKnockFrom] = useState<string | null>(null);
+  const [maxPeers, setMaxPeers] = useState(0);
+  /** 'left' = they hung up; 'gone' = their connection dropped and never came back. */
+  const [endedWhy, setEndedWhy] = useState<'left' | 'gone'>('left');
   const [remoteScreen, setRemoteScreen] = useState(false);
   const [shareError, setShareError] = useState('');
   const [studioOn, setStudioOn] = useState(false);
@@ -279,6 +282,33 @@ export default function App() {
   const attemptsRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
   const leavingRef = useRef(false);
+  const fullRetriesRef = useRef(0);
+  const awayTimerRef = useRef<number | null>(null);
+  /** Until when a peer_joined is someone coming back rather than someone new. */
+  const returnExpectedUntilRef = useRef(0);
+
+  const clearAwayTimer = useCallback(() => {
+    if (awayTimerRef.current !== null) window.clearTimeout(awayTimerRef.current);
+    awayTimerRef.current = null;
+  }, []);
+
+  /**
+   * The call is over for this tab: leave the room on purpose, so a later join
+   * on the same link cannot silently put our audio/video in front of a
+   * stranger while this tab sits forgotten. The local media stream is kept
+   * alive (not stopped) so "Войти снова" reloads without asking for the
+   * camera and mic a second time.
+   */
+  const endCall = useCallback((why: 'left' | 'gone') => {
+    leavingRef.current = true;
+    if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = null;
+    if (awayTimerRef.current !== null) window.clearTimeout(awayTimerRef.current);
+    awayTimerRef.current = null;
+    disconnect();
+    setEndedWhy(why);
+    setPhase('peer-ended');
+  }, []);
 
   /**
    * Open a socket and claim the room. Every reconnect is a brand new peerId
@@ -315,7 +345,7 @@ export default function App() {
     connect();
     await waitFor('connected');
     if (leavingRef.current) return;
-    send({ type: 'join_call', room, pass: readPass(room), identity: identity() });
+    send({ type: 'join_call', room, identity: identity() });
   }, [room]);
 
   const scheduleReconnect = useCallback(() => {
@@ -381,28 +411,6 @@ export default function App() {
       if (!current || leavingRef.current) return;
 
       switch (msg.type) {
-        case 'awaiting_approval':
-          setPhase('knocking');
-          break;
-        case 'knock':
-          // As host: someone is at the door. As guest: retry, the door changed hands.
-          if (msg.peerId) setKnockFrom(msg.peerId);
-          break;
-        case 'knock_denied':
-          setError('Хозяин комнаты не впустил.');
-          setPhase('denied');
-          break;
-        case 'knock_timeout':
-          setError('Никто не ответил. Попробуй ещё раз или напиши хозяину комнаты.');
-          setPhase('denied');
-          break;
-        case 'host_gone':
-          setError('Комната опустела. Зайди снова — теперь дверь свободна.');
-          setPhase('denied');
-          break;
-        case 'host_changed':
-          setIsHost(Boolean(msg.isHost));
-          break;
         case 'floor_changed':
           setFloor(msg.peerId ?? null);
           setFloorBusy(false);
@@ -419,13 +427,12 @@ export default function App() {
           break;
         case 'call_joined':
           attemptsRef.current = 0;
+          fullRetriesRef.current = 0;
+          clearAwayTimer();
           setCamerasOff(Array.isArray(msg.camerasOff) ? msg.camerasOff : []);
-          setIsHost(Boolean(msg.isHost));
-          setKnockFrom(null);
           setSelfId(msg.peerId ?? null);
           selfIdRef.current = msg.peerId ?? null;
           setFloor(msg.floor ?? null);
-          if (typeof msg.pass === 'string') savePass(room, msg.pass);
           // A reconnect is a new peerId, so the room has forgotten that this
           // camera is off. Say it again, or everyone sees a black tile.
           if (!camOnRef.current) send({ type: 'camera_state', on: false });
@@ -434,9 +441,12 @@ export default function App() {
           setPhase(msg.peers.length > 0 ? 'in-call' : 'waiting');
           break;
         case 'peer_joined':
+          clearAwayTimer();
+          // Someone new gets a bell; someone whose connection blinked and who
+          // is simply back does not, or a flaky network would ring all evening.
+          if (Date.now() >= returnExpectedUntilRef.current) playJoinChime();
+          returnExpectedUntilRef.current = 0;
           setPhase('in-call');
-          break;
-        case 'peer_left_room':
           break;
         case 'new_producer':
           await current.consume(msg.producerPeerId, msg.kind, asMediaSource(msg.source));
@@ -451,35 +461,44 @@ export default function App() {
             return msg.on ? without : [...without, msg.peerId];
           });
           break;
-        case 'peer_left':
+        case 'peer_left': {
           setCamerasOff((prev) => prev.filter((id) => id !== msg.peerId));
           current.removePeer(msg.peerId);
           setPeers(current.remotePeers());
-          setKnockFrom(null);
+          // 'left' = pressed hang up. 'lost' = the socket died, 'replaced' =
+          // the same browser arrived on a new socket: both mean "coming back".
+          const comingBack = msg.reason === 'lost' || msg.reason === 'replaced';
+          if (comingBack) returnExpectedUntilRef.current = Date.now() + PEER_RETURN_GRACE_MS;
           if (current.remotePeers().length > 0) {
             setPhase('in-call');
+          } else if (comingBack) {
+            // Stay in the room and keep the seat warm: their client rejoins by
+            // itself and the call picks up where it was, no one presses anything.
+            setPhase('peer-away');
+            clearAwayTimer();
+            awayTimerRef.current = window.setTimeout(() => {
+              awayTimerRef.current = null;
+              endCall('gone');
+            }, PEER_RETURN_GRACE_MS);
           } else {
-            // The other side hung up and the room is empty. Leave the room on
-            // purpose so a later join on the same link cannot silently push our
-            // audio/video onto this still-open tab. The local media stream is
-            // kept alive (not stopped) so "Войти снова" reloads without asking
-            // for camera/mic permission a second time.
+            endCall('left');
+          }
+          break;
+        }
+        case 'room_full':
+          if (typeof msg.maxPeers === 'number') setMaxPeers(msg.maxPeers);
+          // On a reconnect the server may not have reaped our previous socket
+          // yet, so our own stale peer is holding the seat. Wait it out
+          // instead of telling the user the room is taken -- but only so long:
+          // if it stays full, someone else has the seat now.
+          if (attemptsRef.current > 0 && ++fullRetriesRef.current <= MAX_FULL_RETRIES) {
+            disconnect();
+            scheduleReconnect();
+          } else {
             leavingRef.current = true;
             if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
             retryTimerRef.current = null;
             disconnect();
-            setPhase('peer-ended');
-          }
-          break;
-        case 'room_full':
-          // On a reconnect the server may not have reaped our previous socket
-          // yet, so our own stale peer is holding the second slot. Wait it out
-          // instead of telling the user the room is taken.
-          if (attemptsRef.current > 0) {
-            disconnect();
-            scheduleReconnect();
-          } else {
-            setError('В этой комнате уже двое. Подожди, пока кто-то выйдет.');
             setPhase('full');
           }
           break;
@@ -493,6 +512,7 @@ export default function App() {
           leavingRef.current = true;
           if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
           retryTimerRef.current = null;
+          clearAwayTimer();
           current.cleanup();
           streamRef.current?.getTracks().forEach((t) => t.stop());
           disconnect();
@@ -515,7 +535,7 @@ export default function App() {
     onUnexpectedClose(() => scheduleReconnect());
 
     await openSession();
-  }, [openSession, scheduleReconnect]);
+  }, [openSession, scheduleReconnect, clearAwayTimer, endCall]);
 
   useEffect(() => {
     if (room) void start();
@@ -537,6 +557,7 @@ export default function App() {
       window.removeEventListener('online', hurry);
       document.removeEventListener('visibilitychange', onVisible);
       if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      if (awayTimerRef.current !== null) window.clearTimeout(awayTimerRef.current);
       rtcRef.current?.cleanup();
       disconnect();
     };
@@ -588,12 +609,9 @@ export default function App() {
   }, [musicVolume, remoteMusic]);
 
   /**
-   * Own preview, re-attached on every phase change. It used to be attached once
-   * at startup, which works for the host but not for a guest: the knock screen
-   * returns early, so the element the stream was handed to is destroyed while
-   * waiting at the door, and being let in mounts a fresh one with nothing in
-   * it. That is why a user saw a black square of themselves on 09.10 while hearing
-   * the room fine.
+   * Own preview, re-attached whenever the element may have changed: a phase
+   * screen that returns early destroys it, and a swap with the corner unmounts
+   * it. Attaching once at startup left a black square of oneself.
    */
   useEffect(() => {
     const el = localRef.current;
@@ -601,7 +619,7 @@ export default function App() {
     if (el && stream && el.srcObject !== stream) el.srcObject = stream;
   }, [phase, cornerPeer]);
 
-  // Unlock audio on the first tap or key press anywhere, so the knock bell can play later.
+  // Unlock audio on the first tap or key press anywhere, so the join bell can play later.
   useEffect(() => {
     const unlock = () => { ensureAudio(); };
     window.addEventListener('pointerdown', unlock);
@@ -611,20 +629,6 @@ export default function App() {
       window.removeEventListener('keydown', unlock);
     };
   }, []);
-
-  // Someone is at the door: ring now and again every few seconds until the host answers,
-  // and say so in the tab title in case the tab is not in front.
-  useEffect(() => {
-    if (!isHost || !knockFrom) return;
-    playKnockChime();
-    const timer = window.setInterval(playKnockChime, 5000);
-    const title = document.title;
-    document.title = '🔔 Хотят войти — ' + title;
-    return () => {
-      window.clearInterval(timer);
-      document.title = title;
-    };
-  }, [isHost, knockFrom]);
 
   // The person in the corner left: the corner is mine again.
   useEffect(() => {
@@ -675,12 +679,6 @@ export default function App() {
     // Turning the camera off does not stop the video -- the far side would see
     // black frames and no reason for them. Tell the room.
     send({ type: 'camera_state', on: next });
-  };
-
-  const answerKnock = (allow: boolean) => {
-    if (!knockFrom) return;
-    send({ type: 'answer_knock', peerId: knockFrom, allow });
-    setKnockFrom(null);
   };
 
   const canShareScreen = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
@@ -777,7 +775,7 @@ export default function App() {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  if (phase === 'lobby') {
+  if (phase === 'home') {
     return (
       <div className="screen">
         <h1>Созвон</h1>
@@ -787,33 +785,14 @@ export default function App() {
     );
   }
 
-  if (phase === 'knocking') {
-    return (
-      <div className="screen">
-        <h1>Стучимся…</h1>
-        <p className="muted">
-          В комнате «{room}» уже кто-то есть. Ждём, пока тебя впустят — страницу закрывать не надо.
-        </p>
-      </div>
-    );
-  }
-
-  if (phase === 'denied') {
-    return (
-      <div className="screen">
-        <h1>Не впустили</h1>
-        <p className="muted">{error}</p>
-        <button className="primary" onClick={() => window.location.reload()}>Постучаться снова</button>
-      </div>
-    );
-  }
-
   if (phase === 'peer-ended') {
     return (
       <div className="screen">
-        <h1>Собеседник завершил звонок</h1>
+        <h1>{endedWhy === 'gone' ? 'Собеседник не вернулся' : 'Собеседник завершил звонок'}</h1>
         <p className="muted">
-          Звонок окончен. Если хочешь продолжить — нажми «Войти снова».
+          {endedWhy === 'gone'
+            ? 'У него пропала связь, и он не переподключился. Если хочешь подождать в комнате — нажми «Войти снова».'
+            : 'Звонок окончен. Если хочешь продолжить — нажми «Войти снова».'}
         </p>
         <button className="primary" onClick={() => window.location.reload()}>Войти снова</button>
       </div>
@@ -832,10 +811,24 @@ export default function App() {
     );
   }
 
-  if (phase === 'error' || phase === 'full') {
+  if (phase === 'full') {
     return (
       <div className="screen">
-        <h1>{phase === 'full' ? 'Комната занята' : 'Не получилось'}</h1>
+        <h1>Комната заполнена</h1>
+        <p className="muted">
+          В комнате «{room}» заняты все места{maxPeers > 0 ? ` (максимум ${maxPeers})` : ''}.
+          Зайди, когда кто-нибудь выйдет.
+        </p>
+        <button className="primary" onClick={() => window.location.reload()}>Попробовать снова</button>
+        <button onClick={() => (window.location.pathname = '/')}>На главную</button>
+      </div>
+    );
+  }
+
+  if (phase === 'error') {
+    return (
+      <div className="screen">
+        <h1>Не получилось</h1>
         <p className="muted">{error}</p>
         <button className="primary" onClick={() => (window.location.pathname = '/')}>На главную</button>
       </div>
@@ -845,7 +838,12 @@ export default function App() {
   const overlayTitle =
     phase === 'connecting' ? 'Подключаюсь…'
     : phase === 'reconnecting' ? 'Связь прервалась — переподключаюсь…'
+    : phase === 'peer-away' ? 'У собеседника прервалась связь'
     : 'Ждём собеседника';
+  const overlayHint =
+    phase === 'reconnecting' ? 'Страницу обновлять не нужно, вернёмся сами'
+    : phase === 'peer-away' ? 'Оставайся на странице — он вернётся сам, как только связь восстановится'
+    : `Комната «${room}»`;
 
   // Whatever is being shared takes the big frame; faces move to a strip.
   const screenOnStage = remoteScreen || sharing;
@@ -999,21 +997,10 @@ export default function App() {
             />
           </div>
         )}
-        {isHost && knockFrom && (
-          <div className="knock">
-            <p>Кто-то хочет войти в комнату</p>
-            <div className="knock-actions">
-              <button className="primary" onClick={() => answerKnock(true)}>Впустить</button>
-              <button className="danger" onClick={() => answerKnock(false)}>Не пускать</button>
-            </div>
-          </div>
-        )}
         {phase !== 'in-call' && (
           <div className="overlay">
             <h2>{overlayTitle}</h2>
-            <p className="muted">
-              {phase === 'reconnecting' ? 'Страницу обновлять не нужно, вернёмся сами' : `Комната «${room}»`}
-            </p>
+            <p className="muted">{overlayHint}</p>
             <button onClick={copyLink}>{copied ? 'Ссылка скопирована' : 'Скопировать ссылку'}</button>
           </div>
         )}

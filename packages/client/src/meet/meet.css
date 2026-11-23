@@ -311,25 +311,6 @@ video.screen {
   .music-bar input[type='range'] { width: 80px; }
 }
 
-/* The host's door prompt sits above the video but below the join overlay. */
-.knock {
-  position: absolute;
-  top: 16px;
-  right: 16px;
-  /* Above the overlay, not below it: the host is usually sitting on the "waiting
-   * for the other side" overlay precisely when someone knocks, and a prompt
-   * behind it cannot be clicked at all. */
-  z-index: 5;
-  max-width: 260px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: rgba(23, 26, 33, 0.96);
-}
-.knock p { margin: 0 0 10px; font-size: 14px; }
-.knock-actions { display: flex; gap: 8px; }
-.knock-actions button { padding: 8px 12px; font-size: 14px; }
-
 .overlay {
   position: absolute;
   z-index: 4;
