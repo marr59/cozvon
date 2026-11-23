@@ -44,26 +44,25 @@ const PING_INTERVAL_MS = 25_000;
 const MISSED_PONGS_BEFORE_DROP = 2;
 
 /**
- * Door policy. A room name is a public path -- anyone who knows or guesses
- * `/myroom` could walk in, and with MAX_PEERS=2 a stranger taking the slot locks
- * the owner out. So the first peer in holds the door: later arrivals wait in a
- * lobby until they are let in.
- *
- * Approval is remembered as a pass, because the 10-minute reconnect fix means
- * sockets legitimately die and come back; without a pass the host would have to
- * re-admit the same person all evening. Passes live in memory and die with the
- * room, which is the right lifetime for a personal call.
+ * Why a peer is gone, as told to the rest of the room. The three cases look
+ * the same on the wire (a seat is freed) but call for different reactions:
+ * someone who pressed "hang up" ended the call, someone whose socket died is
+ * most likely on their way back, and a replaced seat is the same person
+ * arriving on a new socket a moment later.
  */
-const KNOCK_TIMEOUT_MS = 90_000;
+type LeaveReason = 'left' | 'lost' | 'replaced';
 
 /**
- * Plain 1:1 video calling on named rooms -- the rap battle stripped of the
- * beat, the turns and the queue. Lives on its own WS path so the battle
- * gateway is untouched; both share the single mediasoup router.
+ * Plain video calling on named rooms. A room is just a name from the URL
+ * (cozvon.com/<name>), so a personal link is permanent without any storage.
  *
- * A room is just a name from the URL (meet.sharpwebsite.com/<name>), so a
- * personal link is permanent without any storage: whoever opens it first waits,
- * the second one joins and the call starts.
+ * There is no door and no host. Whoever opens the link is in the room at once,
+ * up to MAX_PEERS seats. It used to be a lobby -- first one in held the door
+ * and let the others in -- but the role lived on a socket, and sockets die: a
+ * dropped connection handed the door to whoever was left, and the person who
+ * had created the room came back to knock on it. With nobody holding anything
+ * there is nothing to lose on a reconnect: the client rejoins the same room
+ * and that is all.
  */
 @WebSocketGateway({ path: '/callws' })
 export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit, OnModuleDestroy {
@@ -74,12 +73,6 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   private peerRoom = new Map<string, string>();
   private missedPongs = new Map<string, number>();
   private heartbeat: NodeJS.Timeout | null = null;
-  /** room -> peerId of whoever holds the door */
-  private hosts = new Map<string, string>();
-  /** room -> passes handed out to admitted peers */
-  private passes = new Map<string, Set<string>>();
-  /** peerId -> pending knock (room + the timer that gives up on it) */
-  private knocks = new Map<string, { room: string; timer: NodeJS.Timeout }>();
   /** room -> who currently holds the studio floor */
   private floors = new Map<string, Floor>();
   /**
@@ -149,8 +142,9 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.wsToPeer.delete(ws);
     this.peers.delete(peerId);
     this.missedPongs.delete(peerId);
-    this.clearKnock(peerId);
-    this.removeFromRoom(peerId);
+    // A socket that closed without leave_call: the tab may be gone for good,
+    // or the network blinked and the client is already reconnecting.
+    this.removeFromRoom(peerId, 'lost');
     this.identities.delete(peerId);
     this.callLog.forget(peerId);
     this.mediasoup.cleanup(peerId);
@@ -176,8 +170,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
     // Re-joining the same room is a no-op rather than a duplicate entry.
     if (this.peerRoom.get(peerId) === room) return;
-    this.removeFromRoom(peerId);
-    this.clearKnock(peerId);
+    this.removeFromRoom(peerId, 'left');
 
     const identity = typeof data?.identity === 'string' && data.identity.length <= 128 ? data.identity : null;
     if (identity) this.identities.set(peerId, identity);
@@ -189,84 +182,51 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     // the seat over rather than add a second one, and do it before counting
     // seats, because the ghost is what fills the room.
     const stale = identity ? this.findSameBrowser(room, identity, peerId) : null;
-    let tookOverSeat = false;
-    if (stale) {
-      tookOverSeat = this.evictForReplacement(stale, peerId, room);
-    }
+    if (stale) this.evictForReplacement(stale, peerId, room);
 
     if (members.size >= MAX_PEERS) {
-      this.send(ws, { type: 'room_full', room });
-      return;
-    }
-
-    // An empty room has no door: whoever arrives first holds it from now on.
-    // A browser that already had a seat is let straight back in: the identity
-    // match is the proof, the pass is only needed on a fresh browser.
-    const roomPasses = this.passes.get(room);
-    const pass = typeof data?.pass === 'string' ? data.pass : null;
-    const admitted = members.size === 0 || tookOverSeat || (pass !== null && roomPasses?.has(pass) === true);
-
-    if (!admitted) {
-      const hostId = this.hosts.get(room);
-      const host = hostId ? this.peers.get(hostId) : undefined;
-      if (!host) {
-        // Door held by nobody reachable -- let them in rather than strand them.
-        this.admit(ws, peerId, room, members);
-        return;
-      }
-      const timer = setTimeout(() => {
-        this.knocks.delete(peerId);
-        this.send(ws, { type: 'knock_timeout' });
-      }, KNOCK_TIMEOUT_MS);
-      this.knocks.set(peerId, { room, timer });
-      this.send(ws, { type: 'awaiting_approval', room });
-      this.send(host, { type: 'knock', peerId });
-      this.logger.log(`Peer ${peerId} is knocking on room "${room}"`);
+      this.send(ws, { type: 'room_full', room, maxPeers: MAX_PEERS });
+      this.logger.log(`Peer ${peerId} turned away from full room "${room}" (${members.size}/${MAX_PEERS})`);
       return;
     }
 
     this.admit(ws, peerId, room, members);
   }
 
-  /** Another peerId in (or knocking on) this room that belongs to the same browser. */
+  /** Another peerId in this room that belongs to the same browser. */
   private findSameBrowser(room: string, identity: string, selfId: string): string | null {
     for (const id of this.rooms.get(room) ?? []) {
       if (id !== selfId && this.identities.get(id) === identity) return id;
-    }
-    for (const [id, knock] of this.knocks) {
-      if (id !== selfId && knock.room === room && this.identities.get(id) === identity) return id;
     }
     return null;
   }
 
   /**
    * Push the previous seat of the same browser out so the new socket can take
-   * it. Returns true when the old peer actually held a seat (as opposed to
-   * merely knocking), i.e. the newcomer is already approved. The door and the
-   * floor are handled here rather than by removeFromRoom: the door stays with
-   * this browser instead of wandering to whoever else is in the room, and the
-   * floor is released because the music that justified it died with the old
+   * it. Done here rather than through removeFromRoom because the room must not
+   * be treated as emptied in between (that would close the call-log session
+   * and forget who has the camera off), and because the others are told this
+   * is a replacement, not a departure: the same person is back in a moment.
+   * The floor is released -- the music that justified it died with the old
    * socket.
    */
-  private evictForReplacement(stale: string, fresh: string, room: string): boolean {
+  private evictForReplacement(stale: string, fresh: string, room: string) {
     const old = this.peers.get(stale);
     if (old) this.send(old, { type: 'replaced' });
 
-    const wasKnocking = this.knocks.has(stale);
-    this.clearKnock(stale);
-
     const members = this.rooms.get(room);
-    const hadSeat = members?.has(stale) === true;
-    if (hadSeat && members) {
+    if (members?.has(stale)) {
       members.delete(stale);
       this.peerRoom.delete(stale);
       this.camerasOff.get(room)?.delete(stale);
-      this.callLog.leave(room, stale, this.identities.get(stale) ?? null, members.size);
+      // Count the seat the newcomer is about to take: a lone person reloading
+      // the page is still one call in the log, not two.
+      this.callLog.leave(room, stale, this.identities.get(stale) ?? null, members.size + 1);
       if (this.floors.get(room)?.peerId === stale) this.clearFloor(room);
-      if (this.hosts.get(room) === stale) this.hosts.set(room, fresh);
+      const reason: LeaveReason = 'replaced';
       for (const otherId of members) {
         const other = this.peers.get(otherId);
-        if (other) this.send(other, { type: 'peer_left', peerId: stale });
+        if (other) this.send(other, { type: 'peer_left', peerId: stale, reason });
       }
       this.mediasoup.cleanup(stale);
     }
@@ -275,11 +235,10 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     // nothing left to tear down.
     this.identities.delete(stale);
     if (old) old.close();
-    this.logger.log(`Peer ${fresh} replaces ${stale} in room "${room}" (${hadSeat ? 'seat' : wasKnocking ? 'knock' : 'none'})`);
-    return hadSeat;
+    this.logger.log(`Peer ${fresh} replaces ${stale} in room "${room}"`);
   }
 
-  /** Put a peer in the room for real and wire up both sides' media. */
+  /** Seat a peer in the room and wire up both sides' media. */
   private admit(ws: WebSocket, peerId: string, room: string, members: Set<string>) {
     const others = [...members];
     members.add(peerId);
@@ -287,22 +246,11 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.peerRoom.set(peerId, room);
     this.callLog.join(room, peerId, this.identities.get(peerId) ?? null, members.size);
 
-    if (!this.hosts.has(room)) this.hosts.set(room, peerId);
-
-    // One pass per admitted peer, replayed on reconnect so the host is not
-    // asked to approve the same person again.
-    const pass = uuidv4();
-    const roomPasses = this.passes.get(room) ?? new Set<string>();
-    roomPasses.add(pass);
-    this.passes.set(room, roomPasses);
-
     this.send(ws, {
       type: 'call_joined',
       room,
       peerId,
       peers: others,
-      pass,
-      isHost: this.hosts.get(room) === peerId,
       maxPeers: MAX_PEERS,
       floor: this.floors.get(room)?.peerId ?? null,
       camerasOff: [...(this.camerasOff.get(room) ?? [])],
@@ -378,48 +326,11 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
-  @SubscribeMessage('answer_knock')
-  handleAnswerKnock(@ConnectedSocket() ws: WebSocket, @MessageBody() data: any) {
-    const hostId = this.wsToPeer.get(ws);
-    if (!hostId) return;
-    const room = this.peerRoom.get(hostId);
-    // Only the peer actually holding the door may answer.
-    if (!room || this.hosts.get(room) !== hostId) return;
-
-    const guestId = String(data?.peerId ?? '');
-    const knock = this.knocks.get(guestId);
-    if (!knock || knock.room !== room) return;
-    this.clearKnock(guestId);
-
-    const guest = this.peers.get(guestId);
-    if (!guest) return;
-
-    if (!data?.allow) {
-      this.send(guest, { type: 'knock_denied' });
-      this.logger.log(`Host ${hostId} denied ${guestId} on room "${room}"`);
-      return;
-    }
-
-    const members = this.rooms.get(room) ?? new Set<string>();
-    if (members.size >= MAX_PEERS) {
-      this.send(guest, { type: 'room_full', room });
-      return;
-    }
-    this.admit(guest, guestId, room, members);
-  }
-
-  private clearKnock(peerId: string) {
-    const knock = this.knocks.get(peerId);
-    if (!knock) return;
-    clearTimeout(knock.timer);
-    this.knocks.delete(peerId);
-  }
-
   @SubscribeMessage('leave_call')
   handleLeaveCall(@ConnectedSocket() ws: WebSocket) {
     const peerId = this.wsToPeer.get(ws);
     if (!peerId) return;
-    this.removeFromRoom(peerId);
+    this.removeFromRoom(peerId, 'left');
     this.mediasoup.cleanup(peerId);
     this.send(ws, { type: 'call_left' });
   }
@@ -433,7 +344,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     return room;
   }
 
-  private removeFromRoom(peerId: string) {
+  private removeFromRoom(peerId: string, reason: LeaveReason) {
     const room = this.peerRoom.get(peerId);
     if (!room) return;
     this.peerRoom.delete(peerId);
@@ -443,44 +354,20 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     this.camerasOff.get(room)?.delete(peerId);
     this.callLog.leave(room, peerId, this.identities.get(peerId) ?? null, members.size);
     if (members.size === 0) {
-      // Nobody left: forget the room entirely, passes included, so a stale pass
-      // cannot unlock a future call.
+      // Nobody left: forget the room entirely.
       this.rooms.delete(room);
-      this.hosts.delete(room);
-      this.passes.delete(room);
       this.floors.delete(room);
       this.camerasOff.delete(room);
-      for (const [guestId, knock] of this.knocks) {
-        if (knock.room !== room) continue;
-        this.clearKnock(guestId);
-        const guest = this.peers.get(guestId);
-        if (guest) this.send(guest, { type: 'host_gone' });
-      }
       return;
     }
 
     for (const otherId of members) {
       const other = this.peers.get(otherId);
-      if (other) this.send(other, { type: 'peer_left', peerId });
+      if (other) this.send(other, { type: 'peer_left', peerId, reason });
     }
 
     // Do not leave the floor with someone who walked out.
     if (this.floors.get(room)?.peerId === peerId) this.clearFloor(room);
-
-    // The door cannot be left unattended -- whoever remains takes it over, and
-    // anyone still knocking is told to retry now that there is someone to ask.
-    if (this.hosts.get(room) === peerId) {
-      const [nextHost] = [...members];
-      this.hosts.set(room, nextHost);
-      const next = this.peers.get(nextHost);
-      if (next) this.send(next, { type: 'host_changed', isHost: true });
-      for (const [guestId, knock] of this.knocks) {
-        if (knock.room !== room) continue;
-        const guest = this.peers.get(guestId);
-        if (guest) this.send(guest, { type: 'knock', retry: true });
-        if (next) this.send(next, { type: 'knock', peerId: guestId });
-      }
-    }
   }
 
   private roommates(peerId: string): string[] {
