@@ -49,15 +49,26 @@ try {
   ok('guest never saw the call end', (await view(guest)).title !== 'Собеседник завершил звонок' && !(await view(guest)).overlay);
   await noDoor('after a reload');
 
+  // 5. The creator opens the link in a second tab: the new tab takes the seat,
+  //    the old one steps aside, and the guest still sees exactly one person.
+  const tab2 = await newPeer(browser, { name: 'creator-tab2', context: creator.ctx });
+  await open(tab2, room);
+  ok('second tab of the same browser takes the seat over', !!(await inCall(tab2, 1)));
+  ok('old tab steps aside', !!(await waitFor(async () => (await view(creator)).title === 'Звонок открыт в другом окне', { label: 'replaced screen' })));
+  ok('guest still has one tile, no twin', !!(await inCall(guest, 1)));
+  await noDoor('after a second tab');
+  await creator.page.close();
+  creator.page = tab2.page;
+
   if (LONG) {
-    // 5. The creator goes for good (tab closed): the guest holds the room for
+    // 6. The creator goes for good (tab closed): the guest holds the room for
     //    a while, then is let go rather than left on camera in an empty room.
     await creator.page.close();
     ok('guest waits for the creator at first', !!(await waitFor(async () => (await view(guest)).title === 'У собеседника прервалась связь', { timeout: 8000, label: 'peer-away' })));
     console.log('  (waiting out the 90 s return window...)');
     ok('...and is released when the creator does not return', !!(await waitFor(async () => (await view(guest)).title === 'Собеседник не вернулся', { timeout: 100000, every: 1000, label: 'gone screen' })));
 
-    // 6. The creator opens the link again, into the room they created, with
+    // 7. The creator opens the link again, into the room they created, with
     //    the guest coming back in: still no door.
     const again = await newPeer(browser, { name: 'creator', context: creator.ctx });
     await open(again, room);
@@ -67,7 +78,7 @@ try {
     const [c, g] = [await view(again), await view(guest)];
     ok('re-entry: nobody was asked to admit or knock', !c.lobbyWords && !g.lobbyWords && ![...c.wsIn, ...g.wsIn].some((m) => /knock|awaiting_approval|host_/.test(m)));
 
-    // 7. A deliberate hang-up is still the end of the call for the other side.
+    // 8. A deliberate hang-up is still the end of the call for the other side.
     await again.page.click('button.hangup');
     ok('hang-up ends the call for the other side at once', !!(await waitFor(async () => (await view(guest)).title === 'Собеседник завершил звонок', { timeout: 8000, label: 'ended screen' })));
   } else {
