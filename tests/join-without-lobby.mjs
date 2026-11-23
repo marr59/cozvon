@@ -48,15 +48,16 @@ try {
   const dText = await d.page.evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
   ok('the screen names the limit and offers a retry', dText.includes(`максимум ${max}`) && dText.includes('Попробовать снова'), dText.slice(0, 140));
 
-  const tilesWhenFull = max - 1; // everybody else, fillers included
+  // Tiles are people sending media: the two other browsers. The signaling-only
+  // fillers hold seats but have no picture.
   const stillA = await view(a);
-  ok('those inside are untouched by the refused join', stillA.tiles === tilesWhenFull && !stillA.overlay && !!(await inCall(b, tilesWhenFull)), `A tiles=${stillA.tiles}`);
+  ok('those inside are untouched by the refused join', stillA.tiles === 2 && !stillA.overlay && !!(await inCall(b, 2)), `A tiles=${stillA.tiles}`);
 
   // A seat frees up -> the retry gets in.
   await c.page.click('button.hangup');
   await sleep(800);
   await d.page.click('button:has-text("Попробовать снова")');
-  ok('after someone leaves, the retry is seated', !!(await inCall(d, max - 1)));
+  ok('after someone leaves, the retry is seated', !!(await inCall(d, 2)) && !!(await inCall(a, 2)));
   ok('A and B stayed in the call through C hanging up', !(await view(a)).overlay && !(await view(b)).overlay && (await view(a)).title !== 'Собеседник завершил звонок');
 } finally {
   extras.forEach((p) => p.close());
