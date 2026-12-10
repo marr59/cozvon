@@ -13,7 +13,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { CallLog } from './call-log';
 
 /**
- * Seats per room. One vCPU shares this box with the battle, and every extra
+ * Seats per room. The server may be a single vCPU, and every extra
  * participant costs the SFU an outgoing stream for each of the others, so this
  * is deliberately a knob rather than a constant: measure, then set it to the
  * measured ceiling minus one.
@@ -34,7 +34,7 @@ type Floor = { peerId: string };
  * completely idle, so anything along the path that drops idle TCP mappings
  * (CGNAT, consumer routers, corporate firewalls) silently kills signaling --
  * and because handleDisconnect tears down the peer's mediasoup transports,
- * a dead socket takes the call with it. Observed live on 2026-10-08: one side
+ * a dead socket takes the call with it. Observed in a live call: one side
  * dropped every 599-600s on the dot for 1.5h while the other held. An
  * app-level ping keeps real data frames flowing both ways; the missed-pong
  * check reaps peers whose socket died without a close frame, so their slot in
@@ -376,7 +376,7 @@ export class CallGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     return [...(this.rooms.get(room) ?? [])].filter((id) => id !== peerId);
   }
 
-  // --- mediasoup signaling (same shapes the battle client already speaks) ----
+  // --- mediasoup signaling ----
 
   @SubscribeMessage('get_router_rtp_capabilities')
   handleGetRtpCapabilities(@ConnectedSocket() ws: WebSocket) {

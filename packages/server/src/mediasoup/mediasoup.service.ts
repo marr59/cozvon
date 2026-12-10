@@ -6,8 +6,7 @@ import { Router, Worker, WebRtcTransport, Producer, Consumer, DtlsParameters, Rt
  * A peer sends several streams at once -- mic, camera, screen (video + tab
  * audio) and `music`, a studio feed taken straight off a DAW through a virtual
  * audio device. So `kind` alone cannot identify a stream: everything is keyed
- * by kind+source. `camera` is the default, which is why the battle -- no screen
- * and no studio feed there -- keeps calling the same methods unchanged.
+ * by kind+source. `camera` is the default.
  */
 export type MediaSource = 'camera' | 'screen' | 'music';
 
@@ -25,7 +24,6 @@ export class MediasoupService implements OnModuleInit {
   private worker: Worker;
   private router: Router;
 
-  // battle room state
   private transports = new Map<string, WebRtcTransport>();
   // producers keyed by `${peerId}_${kind}_${source}` -- a peer can have mic,
   // camera, screen video and screen audio up at the same time
@@ -34,8 +32,8 @@ export class MediasoupService implements OnModuleInit {
   private consumers = new Map<string, Consumer>();
 
   async onModuleInit() {
-    // The RTC range is configurable because the battle and the call now run as
-    // two processes on one box, and two mediasoup workers cannot share ports.
+    // The RTC range is configurable because two mediasoup workers on one
+    // box cannot share ports.
     this.worker = await mediasoup.createWorker({
       logLevel: 'warn',
       rtcMinPort: Number(process.env.MEDIASOUP_RTC_MIN_PORT ?? 40000),
@@ -185,15 +183,6 @@ export class MediasoupService implements OnModuleInit {
     };
   }
 
-  /** Which kinds this peer is already producing (for late joiners). */
-  producerKinds(peerId: string): MediaKind[] {
-    const kinds: MediaKind[] = [];
-    for (const kind of ['audio', 'video'] as MediaKind[]) {
-      if (this.producers.has(`${peerId}_${kind}_camera`)) kinds.push(kind);
-    }
-    return kinds;
-  }
-
   /**
    * Every stream this peer has up, camera and screen alike -- what a late
    * joiner has to be told about so it does not sit on a black screen.
@@ -220,7 +209,7 @@ export class MediasoupService implements OnModuleInit {
     // Close every consumer that involves this peer -- both the ones it owns
     // (`${peerId}_...`) and the ones others hold on its producers
     // (`..._${peerId}_audio` / `..._${peerId}_video`). Otherwise the consumers
-    // map leaks a Consumer per battle forever.
+    // map leaks a Consumer per call forever.
     for (const [key, consumer] of this.consumers) {
       if (key.startsWith(`${peerId}_`) || key.includes(`_${peerId}_`)) {
         consumer.close();

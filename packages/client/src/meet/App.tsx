@@ -107,8 +107,8 @@ function randomRoom(): string {
  * Silence thresholds for the studio feed. A mix sits well below full scale
  * (pre-limiter material around -30 dBFS is normal) and has real pauses in it,
  * so the warning has to be both quieter and slower than a naive check: the
- * first version fired on every gap between phrases and told one caller that the other side
- * heard nothing while they were listening fine.
+ * first version fired on every gap between phrases and claimed the far side
+ * heard nothing while it was listening fine.
  */
 const SILENCE_LEVEL = 0.003; // ≈ -50 dBFS peak
 const SILENCE_GRACE_MS = 6000;
@@ -677,8 +677,7 @@ export default function App() {
   }, [studioPanel, stopPreview]);
 
   // A phone held upright has no room for side-by-side faces: two tiles 186px
-  // wide and 600 tall is how one user's screen ended up half black. Stack them
-  // instead, and let the grid share the height evenly.
+  // wide and 600 tall leave half of the screen black. Stack them instead, and let the grid share the height evenly.
   useEffect(() => {
     const onResize = () => setPortrait(window.innerHeight > window.innerWidth);
     window.addEventListener('resize', onResize);

@@ -2,7 +2,7 @@ import { Device, types } from 'mediasoup-client';
 
 /**
  * Signaling the SFU wiring needs from its host app. Injected rather than
- * imported so one class drives both the battle socket and the plain-call one.
+ * imported, so this class knows nothing about the socket it runs over.
  */
 export interface Signaling {
   send(data: object): void;
@@ -12,8 +12,7 @@ export interface Signaling {
 /**
  * A peer sends up to four streams: mic, camera, screen video and (when the
  * browser gives it) screen audio. `kind` cannot tell camera from screen, so
- * every stream is addressed by kind+source. `camera` is the default end to end,
- * which is why the battle -- no screen sharing there -- needs no changes.
+ * every stream is addressed by kind+source. `camera` is the default end to end.
  */
 export type MediaSource = 'camera' | 'screen' | 'music';
 
@@ -57,16 +56,15 @@ const STUDIO_BITRATE = 256000;
  * Media-path watchdog. The socket and the media take different routes: WS is
  * TCP over 443 through nginx, the audio and video are UDP straight to the
  * worker ports. A path that dies mid-call therefore leaves a healthy socket
- * answering heartbeats while the picture is frozen -- which is exactly how
- * a real call died on 09.10, with nothing in the client noticing. So watch the
- * transports themselves, by state and by whether bytes still arrive.
+ * answering heartbeats while the picture is frozen, with
+ * nothing in the client noticing. So watch the transports themselves, by state and by whether bytes still arrive.
  */
 const ICE_DISCONNECT_GRACE_MS = 20000; // ICE recovers on its own more often than not -- 6s was too trigger-happy
 const INBOUND_POLL_MS = 3000;
 // Ten quiet polls (~30s). Long on purpose: tearing the session down is the
 // expensive answer, and the cheap failure mode -- declaring a path dead while
 // the other side is merely between reconnects -- costs everyone in the room a
-// rebuild. Seen live on 09.10: a guest on a flaky VPN reconnected every ~28s,
+// rebuild. Seen in a live call: a guest on a flaky VPN reconnected every ~28s,
 // and the host's watchdog read the resulting silence as its own path dying and
 // tore the host's session down too, which is a feedback loop, not a recovery.
 const INBOUND_STARVED_TICKS = 10;
@@ -88,9 +86,9 @@ type Producer = types.Producer;
 type Consumer = types.Consumer;
 
 /**
- * Wires the client into the server's mediasoup SFU for a two-way audio+video
+ * Wires the client into the server's mediasoup SFU for a group audio+video
  * call: produces the local camera+mic over a send transport and consumes the
- * opponent's audio and video over a recv transport.
+ * other peers' audio and video over a recv transport.
  *
  * The WS protocol is request/response without correlation ids, so each request
  * awaits the matching response type via socket.waitFor(); produce/consume are
@@ -120,9 +118,7 @@ export class WebRTC {
   private screenStream: MediaStream | null = null;
   private studioStream: MediaStream | null = null;
   private studioDeviceId: string | null = null;
-  // One set of streams per remote peer. The battle only ever has one opponent,
-  // so getRemoteStream() still answers with "the other side"; the call app asks
-  // per peer because it now seats more than two.
+  // One set of streams per remote peer.
   private remoteStreams = new Map<string, MediaStream>();
   private remoteScreenStreams = new Map<string, MediaStream>();
   private remoteMusicStreams = new Map<string, MediaStream>();
@@ -144,12 +140,6 @@ export class WebRTC {
   getLocalStream(): MediaStream | null {
     return this.localStream;
   }
-  /** Single-opponent accessor kept for the battle. */
-  getRemoteStream(): MediaStream {
-    const [first] = this.remoteStreams.values();
-    return first ?? new MediaStream();
-  }
-
   /** Peers we are currently receiving anything from. */
   remotePeers(): string[] {
     return [...new Set([
@@ -471,7 +461,7 @@ export class WebRTC {
     }
   }
 
-  /** Produce the already-acquired local stream (call AFTER matched). */
+  /** Produce the already-acquired local stream (call after joining the room). */
   async startProducing(): Promise<void> {
     if (!this.localStream) return;
     const device = await this.loadDevice();
@@ -604,7 +594,7 @@ export class WebRTC {
     this.screenStream = null;
   }
 
-  /** Enable/disable the local mic at the source (turn-based gating). */
+  /** Enable/disable the local mic at the source. */
   setAudioEnabled(on: boolean): void {
     this.localStream?.getAudioTracks().forEach((t) => { t.enabled = on; });
   }

@@ -1,7 +1,6 @@
 /**
- * Minimal WS signaling for the plain-call app: the same flat `{ type, ... }`
- * protocol the battle uses, minus the clock sync and the beat audio, pointed
- * at the call gateway's own path.
+ * Minimal WS signaling: flat `{ type, ... }` JSON messages to the call
+ * gateway's path.
  *
  * Two things beyond plumbing: it answers the server's heartbeat so an idle
  * call keeps real frames on the wire, and it reports an unexpected close so the
