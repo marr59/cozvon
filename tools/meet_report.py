@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daily call report for meet.sharpwebsite.com, sent to the owner on Telegram.
+"""Daily call report for cozvon.com, sent to the owner on Telegram.
 
 Reads the JSON lines the server appends to /var/log/meet/calls.jsonl (one per
 finished call), picks the calls that ended in the last 24 hours and sends one
@@ -67,7 +67,7 @@ def main():
     solo = [c for _, c in calls if c.get('peak', 0) < 2]
     if not real and not solo:
         if DRY:
-            print('(нет звонков за период — отправки не будет)')
+            print('(no calls in this period -- nothing would be sent)')
         return
 
     lines = ['📞 Звонилка за сутки']

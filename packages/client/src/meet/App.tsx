@@ -314,7 +314,7 @@ export default function App() {
    * The call is over for this tab: leave the room on purpose, so a later join
    * on the same link cannot silently put our audio/video in front of a
    * stranger while this tab sits forgotten. The local media stream is kept
-   * alive (not stopped) so "Войти снова" reloads without asking for the
+   * alive (not stopped) so the "rejoin" button reloads without asking for the
    * camera and mic a second time.
    */
   const endCall = useCallback((why: 'left' | 'gone') => {

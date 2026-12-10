@@ -44,7 +44,7 @@ try {
 
   await open(d, room);
   const full = await waitFor(async () => { const v = await view(d); return v.title === 'Комната заполнена' ? v : null; }, { label: 'D full screen' });
-  ok('D sees "Комната заполнена"', !!full);
+  ok('D sees the "room is full" screen', !!full);
   const dText = await d.page.evaluate(() => document.body.innerText.replace(/\s+/g, ' '));
   ok('the screen names the limit and offers a retry', dText.includes(`максимум ${max}`) && dText.includes('Попробовать снова'), dText.slice(0, 140));
 
