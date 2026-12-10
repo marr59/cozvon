@@ -5,6 +5,13 @@
 Video calls by link. Create a room, send the link, and whoever opens it in a
 browser is in the call. No accounts, no app to install, no lobby and no host.
 
+<p align="center">
+  <img src="docs/call-desktop.png" alt="A two-person call on a desktop" width="70%">
+  &nbsp;
+  <img src="docs/call-phone.png" alt="A three-person call on a phone" width="20%">
+</p>
+<p align="center"><sub>A call on a desktop and on a phone-sized screen. Animated test pictures stand in for the cameras.</sub></p>
+
 ## How it works
 
 - **A room is a URL path.** `cozvon.com/<name>` is a room. The start page makes
@@ -19,7 +26,7 @@ browser is in the call. No accounts, no app to install, no lobby and no host.
 
 ## Features
 
-- Camera and microphone, with mute and camera-off that the others can see
+- Group video with mute and camera-off; a switched-off camera is labelled for the others
 - Front/back camera switch mid-call, when the device has more than one camera
 - Screen sharing, with tab audio where the browser offers it; faces move to a strip
 - **Studio audio**: send a DAW's output from a virtual audio device (BlackHole,
@@ -54,6 +61,26 @@ browser ── WebRTC (UDP/TCP) ───> mediasoup SFU ──> the other brows
 Each browser sends its streams once and the server forwards them to the rest.
 Media is encrypted in transit but is not end-to-end encrypted: the server is
 one end of each connection.
+
+## Engineering notes
+
+Some problems that took real work, and where to find the answers:
+
+- **Calls that freeze while looking connected.** Signaling is TCP and media is
+  mostly UDP, so the picture can die while the socket stays healthy. The client
+  watches ICE state and incoming bytes, and rebuilds the session when media
+  really stops ([webrtc.ts](packages/client/src/webrtc.ts)).
+- **Coming back without a ghost.** Every reconnect is a new socket, which the
+  server may see before noticing the old one is dead. A per-browser id lets the
+  new socket take over the old seat
+  ([call.gateway.ts](packages/server/src/call/call.gateway.ts)).
+- **Switching cameras on a phone.** Phones often cannot run two captures at
+  once, so the old camera stops first, the new track replaces it without
+  renegotiation, and the previous camera is restored if the new one fails
+  ([webrtc.ts](packages/client/src/webrtc.ts)).
+- **Testing calls without cameras.** The end-to-end tests paint each fake camera
+  a different colour, so the far side can check which one it is actually
+  receiving ([tests/lib.mjs](tests/lib.mjs)).
 
 ## Repository layout
 
