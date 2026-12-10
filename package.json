@@ -1,5 +1,7 @@
 {
-  "name": "rap-battle-platform",
+  "name": "cozvon",
+  "description": "Video calls by link: open a URL and you are in the room",
+  "homepage": "https://cozvon.com",
   "version": "1.0.0",
   "private": true,
   "scripts": {
