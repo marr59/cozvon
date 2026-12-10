@@ -1,115 +1,131 @@
-# Rap Battle Platform
+# cozvon
 
-A freestyle rap battle platform MVP with real-time **audio + video** via WebRTC (mediasoup SFU) so opponents hear and see each other, synchronized beat playback, and server-authoritative round timers.
+**Live: https://cozvon.com**
 
-## Architecture
+Video calls by link. Create a room, send the link, and whoever opens it in a
+browser is in the call. No accounts, no app to install, no lobby and no host.
 
-- **Frontend**: React + TypeScript + Vite + mediasoup-client (camera+mic produce/consume) + Web Audio API + Zustand
-- **Backend**: Node.js + NestJS + WebSocket (native ws) + mediasoup SFU
-- **Matchmaking**: Redis Sorted Set + Lua atomic pop for race-free pairing
-- **DB**: PostgreSQL via Prisma
-- **Beat sync**: Client pre-fetches beat, plays via AudioContext. Server sends `{beatUrl, startAtServerTs}` at the *start* of the countdown so the client has lookahead to schedule playback. An RTT-corrected `ping`/`pong` clock handshake aligns the two clocks.
+## How it works
 
-## Battle Flow
+- **A room is a URL path.** `cozvon.com/<name>` is a room. The start page makes
+  up a random six-character name; any name you type works too and stays valid,
+  because there is nothing to create or expire. Names may use Latin or Russian
+  letters, digits, `-` and `_`, up to 64 characters.
+- **Anyone with the link walks in.** Nobody knocks and nobody is admitted. The
+  name is the only thing keeping a room private, so use a random one if that
+  matters.
+- **Seats are limited** (4 per room by default, see `CALL_MAX_PEERS`). One past
+  the limit gets a "room is full" screen and can retry.
 
-1. Player opens app → connects via WebSocket → receives `peerId`
-2. Player clicks **Find an Opponent** → joins Redis queue
-3. Server atomically pops 2 players → sends `matched` with beat info
-4. Clock sync: client sends several `ping`s; server replies `pong`; client keeps the lowest-RTT offset sample
-5. Server sends `round_start` (with future `startAtServerTs`) at the start of each 3-second countdown; both clients schedule beat playback for the aligned start time and flip countdown → round locally
-6. 2 rounds × 60 seconds
-7. Round timer counts down on-screen; `round_end` → `battle_end`
+## Features
 
-## Repo Structure
+- Camera and microphone, with mute and camera-off that the others can see
+- Front/back camera switch mid-call, when the device has more than one camera
+- Screen sharing, with tab audio where the browser offers it; faces move to a strip
+- **Studio audio**: send a DAW's output from a virtual audio device (BlackHole,
+  Loopback and the like) as a separate stereo 256 kbps stream with voice
+  processing off. One person at a time holds the floor, and listeners have
+  their own volume control for it
+- Draggable self-view that snaps to a corner; tap it to swap places
+- A bell when somebody new joins
+- Automatic reconnect: a dropped connection rejoins by itself, and the other
+  side holds the room for 90 seconds. Opening the link again in the same
+  browser takes over the old seat instead of adding a second one
+
+The interface is currently in Russian.
+
+## Stack
+
+| Part | Built with |
+|---|---|
+| Client | React 18, TypeScript, Vite, mediasoup-client |
+| Server | Node.js, NestJS, native WebSocket (`ws`), mediasoup SFU |
+| Media | WebRTC, Opus and VP8, over UDP with a TCP fallback |
+
+There is no database. Rooms live in server memory for as long as someone is in
+them.
 
 ```
-rap-battle-platform/
-  packages/
-    server/      # NestJS + mediasoup SFU
-    client/      # React + Vite
-  docker-compose.yml
-  README.md
+browser ── WebSocket /callws ──> NestJS gateway   (join, leave, signaling)
+browser ── WebRTC (UDP/TCP) ───> mediasoup SFU ──> the other browsers
 ```
 
-## Quick Start (Docker)
+Each browser sends its streams once and the server forwards them to the rest.
+Media is encrypted in transit but is not end-to-end encrypted: the server is
+one end of each connection.
+
+## Repository layout
+
+```
+packages/
+  client/src/
+    meet/App.tsx         the whole call UI
+    meet/signaling.ts    WebSocket client and heartbeat replies
+    webrtc.ts            mediasoup-client wiring, camera switch, media watchdog
+  server/src/
+    call/call.gateway.ts rooms, seats, floor control, signaling
+    call/call-log.ts     one JSON line per finished call
+    mediasoup/           SFU worker, transports, producers, consumers
+tests/                   Playwright end-to-end tests
+tools/meet_report.py     daily call summary sent to Telegram
+```
+
+## Run it locally
+
+You need Node.js 20+ and pnpm 9.
 
 ```bash
-# Clone
-git clone https://github.com/marr59/rap-battle-platform
-cd rap-battle-platform
-
-# Start postgres + redis + server
-docker-compose up --build
-
-# In another terminal, run the client dev server
-cd packages/client
-pnpm install
-pnpm dev
+pnpm install --frozen-lockfile
+VITE_CALL_WS_URL=ws://localhost:3002/callws pnpm build
 ```
 
-The client runs at http://localhost:5173 and connects to the server at ws://localhost:3001/ws.
-
-## Local Development (without Docker)
-
-### Prerequisites
-- Node.js 20+
-- pnpm 9+
-- PostgreSQL 16
-- Redis 7
-
-### Server
+Then start the two halves, each in its own terminal:
 
 ```bash
-cd packages/server
-pnpm install
-cp .env.example .env   # edit DB/Redis URLs
-pnpm prisma:migrate
-pnpm prisma:seed       # seeds 5 placeholder beats
-pnpm dev
+CALL_LOG_PATH=/tmp/calls.jsonl pnpm --dir packages/server start
+pnpm --dir packages/client preview --port 5174
 ```
 
-### Client
+Open http://localhost:5174. `VITE_CALL_WS_URL` is needed because on localhost
+the client looks for the server on port 3001 by default, while the server
+listens on 3002.
 
-```bash
-cd packages/client
-pnpm install
-pnpm dev
-```
+Use the built client rather than `pnpm dev`: in Vite's dev mode React
+StrictMode mounts the app twice, and the call screen stays on "connecting".
 
-## Environment Variables (server)
+For deployment, build without `VITE_CALL_WS_URL`; the client then talks to the
+host it was loaded from.
 
-| Variable | Default | Description |
+The client build is a static site in `packages/client/dist`. Serve it with every
+unknown path falling back to `index.html`, proxy `/callws` to the server, and
+use HTTPS: browsers only give out the camera on a secure origin. The server
+runs with `node dist/main.js` from `packages/server`.
+
+## Server configuration
+
+Read from the process environment; the server does not load `.env` files.
+
+| Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | — | PostgreSQL connection string |
-| `REDIS_HOST` | `localhost` | Redis host |
-| `REDIS_PORT` | `6379` | Redis port |
-| `PORT` | `3001` | HTTP/WS server port |
-| `MEDIASOUP_LISTEN_IP` | `0.0.0.0` | mediasoup RTC listen IP |
-| `MEDIASOUP_ANNOUNCED_IP` | `127.0.0.1` | mediasoup public IP (set to server's public IP in production) |
+| `PORT` | `3002` | HTTP and WebSocket port |
+| `CALL_MAX_PEERS` | `4` | Seats per room |
+| `MEDIASOUP_LISTEN_IP` | `0.0.0.0` | Address the media server binds to |
+| `MEDIASOUP_ANNOUNCED_IP` | `127.0.0.1` | Address browsers send media to; the public IP in production |
+| `MEDIASOUP_RTC_MIN_PORT` | `40000` | Start of the media port range |
+| `MEDIASOUP_RTC_MAX_PORT` | `49999` | End of the media port range |
+| `CALL_LOG_PATH` | `/var/log/meet/calls.jsonl` | Where finished calls are logged |
 
-## WebSocket Message Protocol
+The call log records the room name, start and end times, and each participant's
+IP address with an approximate city and country, which are looked up through
+ip-api.com. No audio or video is recorded.
 
-| Message | Direction | Description |
-|---|---|---|
-| `connected` | S→C | Assigns `peerId` |
-| `queue_join` | C→S | Join matchmaking queue |
-| `queue_joined` | S→C | Confirmed in queue |
-| `queue_leave` | C→S | Leave queue |
-| `matched` | S→C | Opponent found; includes beat info |
-| `ping` / `pong` | C→S / S→C | RTT-corrected clock offset sampling |
-| `clock_sync` | S→C | One-shot fallback offset hint (used until ping samples land) |
-| `round_start` | S→C | Sent at countdown start; `startAtServerTs` (future) for beat alignment |
-| `new_producer` | S→C | Opponent started a track (`kind`: audio/video); consume it |
-| `round_end` | S→C | Round over |
-| `battle_end` | S→C | All rounds done |
-| `get_router_rtp_capabilities` | C→S | mediasoup handshake |
-| `create_send_transport` / `create_recv_transport` | C→S | WebRTC transport |
-| `connect_transport` | C→S | DTLS connect |
-| `produce` | C→S | Start sending a track (`kind`: audio/video) |
-| `consume` | C→S | Start receiving an opponent track (`kind`: audio/video) |
+## Tests
 
-## Production Notes
+Playwright scripts drive real browser pages through joining, reconnecting and
+switching cameras. See [tests/README.md](tests/README.md).
 
-- Set `MEDIASOUP_ANNOUNCED_IP` to your server's public IP for WebRTC to work through NAT
-- Scale with multiple workers if needed (mediasoup is single-threaded per router)
-- Add TURN server for clients behind strict NAT
+## Known limits
+
+- No TURN server: a network that blocks both UDP and TCP on the media ports
+  cannot connect.
+- One mediasoup worker, so media for all rooms runs on a single CPU core.
