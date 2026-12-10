@@ -32,7 +32,8 @@ browser is in the call. No accounts, no app to install, no lobby and no host.
   side holds the room for 90 seconds. Opening the link again in the same
   browser takes over the old seat instead of adding a second one
 
-The interface is currently in Russian.
+The interface follows the browser: Russian if Russian is among its languages,
+English otherwise.
 
 ## Stack
 
@@ -60,6 +61,7 @@ one end of each connection.
 packages/
   client/src/
     meet/App.tsx         the whole call UI
+    meet/i18n.ts         every on-screen text, in Russian and English
     meet/signaling.ts    WebSocket client and heartbeat replies
     webrtc.ts            mediasoup-client wiring, camera switch, media watchdog
   server/src/
@@ -121,8 +123,8 @@ ip-api.com. No audio or video is recorded.
 
 ## Tests
 
-Playwright scripts drive real browser pages through joining, reconnecting and
-switching cameras. See [tests/README.md](tests/README.md).
+Playwright scripts drive real browser pages through joining, reconnecting,
+switching cameras and the two interface languages. See [tests/README.md](tests/README.md).
 
 ## Known limits
 

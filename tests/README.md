@@ -22,10 +22,12 @@ BASE=https://cozvon.com node tests/drop-and-return.mjs
 |---|---|
 | `join-without-lobby.mjs` | whoever opens the link is in: two people, a third, the join bell, a full room refusing the next one without disturbing those inside |
 | `drop-and-return.mjs` | a dropped connection (closed socket, silent death, reload, tab closed) brings the person back with nobody admitting anybody; hang-up still ends the call. `SKIP_LONG=1` skips the 90 s wait |
+| `language.mjs` | the interface follows the browser: Russian if Russian is among its languages, English otherwise, with no Russian left anywhere on an English screen; two people in one call each get their own |
 | `camera-switch.mjs` | front/back switch keeps the same remote track and sends no signaling; mirror only for the front camera; camera-off survives; a failed switch keeps the previous camera; works alongside screen share |
 
-The interface is in Russian, so the Russian strings in these scripts are
-selectors and expected screen text, not comments. They have to match the UI.
+The test browsers run in Russian by default, so the Russian strings in these
+scripts are selectors and expected screen text, not comments. They have to match
+the `ru` half of `packages/client/src/meet/i18n.ts`.
 
 Local target: run the server with `PORT=3002 CALL_MAX_PEERS=3 node dist/main.js`
 and serve a client built with `VITE_CALL_WS_URL=ws://localhost:3002/callws`

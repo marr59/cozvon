@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { asMediaSource, CameraFacing, CameraSwitchError, STUDIO_CONSTRAINTS, WebRTC } from '../webrtc';
+import { t } from './i18n';
 import { connect, disconnect, onMessage, onUnexpectedClose, send, waitFor } from './signaling';
 
 type Phase =
@@ -212,7 +213,7 @@ function PeerTile({ peerId, rtc, speaking, small, cameraOff, stream, mirrored, m
     <div
       className={`tile${small ? ' small' : ''}${speaking ? ' speaking' : ''}${onClick ? ' clickable' : ''}`}
       onClick={onClick}
-      title={onClick ? 'Поменять местами' : undefined}
+      title={onClick ? t.swap : undefined}
     >
       {/* The element stays mounted with the camera off -- the voice comes out
           of it, and the cover is drawn on top rather than in its place. */}
@@ -220,10 +221,10 @@ function PeerTile({ peerId, rtc, speaking, small, cameraOff, stream, mirrored, m
       {cameraOff && (
         <div className="tile-off">
           <span className="tile-off-icon">🎥</span>
-          <span>Камера выключена</span>
+          <span>{t.cameraOffTile}</span>
         </div>
       )}
-      {speaking && <span className="tile-badge">🎧 играет</span>}
+      {speaking && <span className="tile-badge">🎧 {t.playing}</span>}
     </div>
   );
 }
@@ -361,7 +362,7 @@ export default function App() {
         setStreamVersion((v) => v + 1);
         if (localRef.current) localRef.current.srcObject = fresh;
       } catch {
-        setError('Камера или микрофон пропали. Обнови страницу и разреши доступ.');
+        setError(t.mediaLost);
         setPhase('error');
         return;
       }
@@ -391,7 +392,7 @@ export default function App() {
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
     } catch {
-      setError('Нет доступа к камере или микрофону. Разреши доступ в браузере и обнови страницу.');
+      setError(t.mediaDenied);
       setPhase('error');
       return;
     }
@@ -531,7 +532,9 @@ export default function App() {
           }
           break;
         case 'call_error':
-          setError(msg.message ?? 'Ошибка комнаты');
+          // The one thing the server refuses a join for. Its own wording is
+          // not shown: the server does not know this person's language.
+          setError(t.badRoomName);
           setPhase('error');
           break;
         case 'replaced':
@@ -612,7 +615,7 @@ export default function App() {
       const audio: MediaTrackConstraints = { ...STUDIO_CONSTRAINTS, deviceId: { exact: deviceId } };
       setPreviewStream(await navigator.mediaDevices.getUserMedia({ audio, video: false }));
     } catch {
-      setShareError('Этот вход не открылся. Выбери другой.');
+      setShareError(t.inputFailed);
     }
   }, [stopPreview]);
 
@@ -742,9 +745,9 @@ export default function App() {
         streamRef.current = rtc.getLocalStream() ?? streamRef.current;
         const code = e instanceof CameraSwitchError ? e.code : 'failed';
         showCamNotice(
-          code === 'no-second-camera' ? 'Вторая камера не найдена'
-          : code === 'lost' ? 'Камера не открылась. Обнови страницу, чтобы вернуть видео.'
-          : 'Не получилось переключить камеру — осталась прежняя',
+          code === 'no-second-camera' ? t.noSecondCamera
+          : code === 'lost' ? t.cameraLost
+          : t.cameraKept,
         );
       } finally {
         setFacing(rtc.cameraFacing());
@@ -777,7 +780,7 @@ export default function App() {
     } catch (e) {
       // Cancelling the picker is a NotAllowedError -- not worth a message.
       if ((e as Error)?.name !== 'NotAllowedError') {
-        setShareError('Не получилось начать показ экрана.');
+        setShareError(t.shareFailed);
       }
       setSharing(false);
     }
@@ -828,7 +831,7 @@ export default function App() {
       setStudioOn(true);
       setStudioPanel(false);
     } catch {
-      setShareError('Не получилось открыть этот аудиовход. Проверь, что DAW отдаёт звук в выбранное устройство.');
+      setShareError(t.studioFailed);
       setStudioOn(false);
     }
   };
@@ -839,13 +842,7 @@ export default function App() {
    * the person goes back to the chat) and then re-tapped after every drop.
    */
   const copyLink = async () => {
-    await navigator.clipboard.writeText(
-      `Го созвон!\n\n` +
-      `Я жду тебя в комнате:\n${window.location.href}\n\n` +
-      `⚠️ Важно: не открывай ссылку внутри Telegram.\n` +
-      `Скопируй её и вставь в любой браузер.\n\n` +
-      `Если связь прервётся — просто останься на странице, она восстановится сама.`,
-    );
+    await navigator.clipboard.writeText(t.invite(window.location.href));
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -853,9 +850,9 @@ export default function App() {
   if (phase === 'home') {
     return (
       <div className="screen">
-        <h1>Созвон</h1>
-        <p className="muted">Создай комнату и отправь ссылку — собеседник просто откроет её в браузере.</p>
-        <button className="primary" onClick={createRoom}>Создать комнату</button>
+        <h1>{t.title}</h1>
+        <p className="muted">{t.homeHint}</p>
+        <button className="primary" onClick={createRoom}>{t.createRoom}</button>
       </div>
     );
   }
@@ -863,13 +860,11 @@ export default function App() {
   if (phase === 'peer-ended') {
     return (
       <div className="screen">
-        <h1>{endedWhy === 'gone' ? 'Собеседник не вернулся' : 'Собеседник завершил звонок'}</h1>
+        <h1>{endedWhy === 'gone' ? t.peerGone : t.peerHungUp}</h1>
         <p className="muted">
-          {endedWhy === 'gone'
-            ? 'У него пропала связь, и он не переподключился. Если хочешь подождать в комнате — нажми «Войти снова».'
-            : 'Звонок окончен. Если хочешь продолжить — нажми «Войти снова».'}
+          {endedWhy === 'gone' ? t.peerGoneHint : t.peerHungUpHint}
         </p>
-        <button className="primary" onClick={() => window.location.reload()}>Войти снова</button>
+        <button className="primary" onClick={() => window.location.reload()}>{t.rejoin}</button>
       </div>
     );
   }
@@ -877,11 +872,11 @@ export default function App() {
   if (phase === 'replaced') {
     return (
       <div className="screen">
-        <h1>Звонок открыт в другом окне</h1>
+        <h1>{t.replaced}</h1>
         <p className="muted">
-          Ты открыл эту же комнату ещё раз, и звонок продолжается там. Эту вкладку можно закрыть.
+          {t.replacedHint}
         </p>
-        <button className="primary" onClick={() => window.location.reload()}>Вернуть звонок сюда</button>
+        <button className="primary" onClick={() => window.location.reload()}>{t.takeBack}</button>
       </div>
     );
   }
@@ -889,13 +884,12 @@ export default function App() {
   if (phase === 'full') {
     return (
       <div className="screen">
-        <h1>Комната заполнена</h1>
+        <h1>{t.full}</h1>
         <p className="muted">
-          В комнате «{room}» заняты все места{maxPeers > 0 ? ` (максимум ${maxPeers})` : ''}.
-          Зайди, когда кто-нибудь выйдет.
+          {t.fullHint(room, maxPeers)}
         </p>
-        <button className="primary" onClick={() => window.location.reload()}>Попробовать снова</button>
-        <button onClick={() => (window.location.pathname = '/')}>На главную</button>
+        <button className="primary" onClick={() => window.location.reload()}>{t.tryAgain}</button>
+        <button onClick={() => (window.location.pathname = '/')}>{t.toHome}</button>
       </div>
     );
   }
@@ -903,22 +897,22 @@ export default function App() {
   if (phase === 'error') {
     return (
       <div className="screen">
-        <h1>Не получилось</h1>
+        <h1>{t.errorTitle}</h1>
         <p className="muted">{error}</p>
-        <button className="primary" onClick={() => (window.location.pathname = '/')}>На главную</button>
+        <button className="primary" onClick={() => (window.location.pathname = '/')}>{t.toHome}</button>
       </div>
     );
   }
 
   const overlayTitle =
-    phase === 'connecting' ? 'Подключаюсь…'
-    : phase === 'reconnecting' ? 'Связь прервалась — переподключаюсь…'
-    : phase === 'peer-away' ? 'У собеседника прервалась связь'
-    : 'Ждём собеседника';
+    phase === 'connecting' ? t.connecting
+    : phase === 'reconnecting' ? t.reconnecting
+    : phase === 'peer-away' ? t.peerAway
+    : t.waiting;
   const overlayHint =
-    phase === 'reconnecting' ? 'Страницу обновлять не нужно, вернёмся сами'
-    : phase === 'peer-away' ? 'Оставайся на странице — он вернётся сам, как только связь восстановится'
-    : `Комната «${room}»`;
+    phase === 'reconnecting' ? t.reconnectingHint
+    : phase === 'peer-away' ? t.peerAwayHint
+    : t.roomName(room);
   // Own picture is a mirror only for the front camera: with the back one a
   // mirrored preview pans the wrong way and shows text backwards.
   const mirrorSelf = facing !== 'environment';
@@ -1049,7 +1043,7 @@ export default function App() {
         {(sharing || studioOn) && (
           <div className="badge">
             <span>
-              {sharing && studioOn ? 'Экран + студийный звук' : sharing ? 'Ты показываешь экран' : 'Студийный звук идёт'}
+              {sharing && studioOn ? t.sharingBoth : sharing ? t.sharingScreen : t.studioLive}
             </span>
             {studioOn && (
               <span className="meter badge-meter">
@@ -1059,12 +1053,12 @@ export default function App() {
           </div>
         )}
         {studioOn && silentTooLong && (
-          <div className="warn">Студийный звук включён, но сигнала нет уже несколько секунд</div>
+          <div className="warn">{t.studioSilent}</div>
         )}
-        {floorBusy && <div className="warn">Сейчас играет другой участник — дождись, пока он закончит</div>}
+        {floorBusy && <div className="warn">{t.floorBusy}</div>}
         {remoteMusic && (
           <div className="music-bar">
-            <span>🎧 Студийный звук участника</span>
+            <span>🎧 {t.remoteStudio}</span>
             <input
               type="range"
               min={0}
@@ -1072,7 +1066,7 @@ export default function App() {
               step={0.01}
               value={musicVolume}
               onChange={(e) => setMusicVolume(Number(e.target.value))}
-              aria-label="Громкость студийного звука"
+              aria-label={t.studioVolume}
             />
           </div>
         )}
@@ -1081,7 +1075,7 @@ export default function App() {
           <div className="overlay">
             <h2>{overlayTitle}</h2>
             <p className="muted">{overlayHint}</p>
-            <button onClick={copyLink}>{copied ? 'Ссылка скопирована' : 'Скопировать ссылку'}</button>
+            <button onClick={copyLink}>{copied ? t.linkCopied : t.copyLink}</button>
           </div>
         )}
         {/* The small window. Upright like a phone on a portrait screen, wider than
@@ -1096,7 +1090,7 @@ export default function App() {
           onPointerUp={onCornerUp}
           onPointerCancel={onCornerUp}
           onClick={onCornerClick}
-          title={peers.length > 0 ? 'Поменять местами, или перетащи в угол' : 'Перетащи в любой угол'}
+          title={peers.length > 0 ? t.swapOrDrag : t.drag}
         >
           {cornerPeer !== null && !screenOnStage ? (
             <PeerTile
@@ -1117,8 +1111,7 @@ export default function App() {
       {studioPanel && !studioOn && (
         <div className="studio-panel">
           <p className="muted small">
-            Выбери вход, в который DAW отдаёт звук. Запусти воспроизведение — полоска ниже
-            должна двигаться. Обработка голоса отключена, звук идёт в стерео 256 кбит/с.
+            {t.studioHelp}
           </p>
           <select
             value={studioDevice}
@@ -1129,33 +1122,31 @@ export default function App() {
           >
             {inputs.map((d) => (
               <option key={d.deviceId} value={d.deviceId}>
-                {d.label || 'Аудиовход'}
+                {d.label || t.audioInput}
               </option>
             ))}
           </select>
 
-          <div className="meter" aria-label="Уровень сигнала">
+          <div className="meter" aria-label={t.signalLevel}>
             <div className="meter-fill" style={{ width: `${Math.min(100, previewLevel * 140)}%` }} />
           </div>
           <p className="muted small">
-            {previewLevel > SILENCE_LEVEL
-              ? 'Сигнал есть — можно включать.'
-              : 'Сигнала нет. Проверь, что DAW играет и её выход идёт в это устройство. Если ты сам перестал слышать звук — выбери в DAW не BlackHole напрямую, а Multi-Output Device.'}
+            {previewLevel > SILENCE_LEVEL ? t.signalOk : t.signalNone}
           </p>
 
           <div className="studio-actions">
-            <button className="primary" onClick={toggleStudio}>Включить</button>
-            <button onClick={() => setStudioPanel(false)}>Отмена</button>
+            <button className="primary" onClick={toggleStudio}>{t.turnOn}</button>
+            <button onClick={() => setStudioPanel(false)}>{t.cancel}</button>
           </div>
         </div>
       )}
 
       <div className="controls">
         <button onClick={toggleMic} className={micOn ? '' : 'off'}>
-          {micOn ? 'Микрофон вкл' : 'Микрофон выкл'}
+          {micOn ? t.micOn : t.micOff}
         </button>
         <button onClick={toggleCam} className={camOn ? '' : 'off'}>
-          {camOn ? 'Камера вкл' : 'Камера выкл'}
+          {camOn ? t.camOn : t.camOff}
         </button>
         {/* Only where there is something to switch to: a phone, or a desktop
             with a second webcam. */}
@@ -1164,8 +1155,8 @@ export default function App() {
             onClick={switchCamera}
             className="switch-cam"
             disabled={switching || sessionBusy}
-            aria-label="Сменить камеру"
-            title={facing === 'environment' ? 'Переключить на фронтальную камеру' : 'Переключить на заднюю камеру'}
+            aria-label={t.switchCamera}
+            title={facing === 'environment' ? t.toFrontCamera : t.toBackCamera}
           >
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
               <path
@@ -1173,35 +1164,35 @@ export default function App() {
                 d="M20 5h-3.17l-1.84-2H9.01L7.17 5H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm-8 13c-2.76 0-5-2.24-5-5H5l2.5-2.5L10 13H8c0 2.21 1.79 4 4 4 .58 0 1.13-.13 1.62-.35l.74.74c-.71.37-1.5.61-2.36.61zm4.5-2.5L14 13h2c0-2.21-1.79-4-4-4-.58 0-1.13.13-1.62.35l-.74-.73C10.35 8.24 11.14 8 12 8c2.76 0 5 2.24 5 5h2l-2.5 2.5z"
               />
             </svg>
-            <span>{switching ? 'Переключаю…' : 'Сменить камеру'}</span>
+            <span>{switching ? t.switchingCamera : t.switchCamera}</span>
           </button>
         )}
         {canShareScreen && (
           <button onClick={toggleShare} className={sharing ? 'off' : ''}>
-            {sharing ? 'Остановить показ' : 'Показать экран'}
+            {sharing ? t.stopSharing : t.shareScreen}
           </button>
         )}
         <button
           onClick={studioOn ? toggleStudio : openStudioPanel}
           className={studioOn ? 'off' : ''}
           disabled={!studioOn && floorHeldByOther}
-          title={floorHeldByOther ? 'Сейчас играет другой участник' : undefined}
+          title={floorHeldByOther ? t.floorHeldTitle : undefined}
         >
-          {studioOn ? 'Закончить и передать слово'
-            : floorHeldByOther ? 'Играет другой'
-            : 'Взять слово (студийный звук)'}
+          {studioOn ? t.releaseFloor
+            : floorHeldByOther ? t.floorHeld
+            : t.takeFloor}
         </button>
-        <button onClick={copyLink}>{copied ? 'Скопировано' : 'Ссылка'}</button>
+        <button onClick={copyLink}>{copied ? t.copiedShort : t.linkShort}</button>
         {/* The one button people look for when they want out. Closing the tab
          * also ends the call, but nobody should have to know that. */}
-        <button onClick={hangUp} className="hangup" aria-label="Завершить звонок" title="Завершить звонок">
+        <button onClick={hangUp} className="hangup" aria-label={t.hangUpTitle} title={t.hangUpTitle}>
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path
               fill="currentColor"
               d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.29-.7.29-.28 0-.53-.11-.71-.29L.29 13.08c-.18-.17-.29-.42-.29-.7 0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.7l-2.48 2.49c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.68-1.37-2.66-1.86-.33-.16-.56-.5-.56-.9V9.72C15.15 9.25 13.6 9 12 9z"
             />
           </svg>
-          <span>Завершить</span>
+          <span>{t.hangUp}</span>
         </button>
       </div>
       {shareError && <p className="muted small">{shareError}</p>}

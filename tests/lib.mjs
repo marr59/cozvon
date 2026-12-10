@@ -175,9 +175,13 @@ function pageSetup(opts) {
   t.closeLastSocket = () => t.sockets[t.sockets.length - 1].close();
 }
 
-/** One participant: its own browser context (so its own identity) and page. */
-export async function newPeer(browser, { name = 'peer', viewport = { width: 1280, height: 800 }, cameras = 1, desktop = false, exclusive = false, context = null } = {}) {
-  const ctx = context ?? await browser.newContext({ viewport, permissions: ['camera', 'microphone'] });
+/**
+ * One participant: its own browser context (so its own identity) and page.
+ * The browser is Russian unless told otherwise, because the interface follows
+ * the browser's language and most of these tests look for Russian text.
+ */
+export async function newPeer(browser, { name = 'peer', viewport = { width: 1280, height: 800 }, cameras = 1, desktop = false, exclusive = false, context = null, locale = 'ru-RU' } = {}) {
+  const ctx = context ?? await browser.newContext({ viewport, locale, permissions: ['camera', 'microphone', 'clipboard-read', 'clipboard-write'] });
   if (!context) await ctx.addInitScript(pageSetup, { cameras, desktop, exclusive });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => console.log(`[${name} pageerror] ${e.message}`));
